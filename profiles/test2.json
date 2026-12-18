@@ -2,29 +2,29 @@
   "control_pad": {
     "esc_source": "bdshot",
     "forward": [
-      0.01,
-      0.01,
-      0.01
+      0.08,
+      0.08,
+      0.08
     ],
     "backward": [
-      -0.01,
-      -0.01,
-      -0.01
+      -0.14,
+      -0.14,
+      -0.14
     ],
     "rotate_left": [
       0.0,
-      0.0,
-      0.01
+      0.23,
+      -0.23
     ],
     "rotate_right": [
       0.0,
-      0.0,
-      -0.01
+      -0.23,
+      0.23
     ],
     "up": [
-      0.01,
-      0.0,
-      0.0
+      -0.3,
+      0.12,
+      0.12
     ],
     "down": [
       -0.01,
@@ -33,13 +33,13 @@
     ],
     "roll_left": [
       0.0,
-      0.01,
-      0.0
+      0.3,
+      -0.3
     ],
     "roll_right": [
       0.0,
-      -0.01,
-      0.0
+      -0.3,
+      0.3
     ]
   },
   "serial": {
@@ -61,7 +61,7 @@
   },
   "ledc": {
     "timer0": {
-      "hz": 47990
+      "hz": 250000
     },
     "timer1": {
       "hz": 5000
@@ -137,7 +137,7 @@
   "dshot": {
     "num_devices": 4,
     "device1": {
-      "gpio": "GPIO9",
+      "gpio": "GPIO1",
       "rate": "600",
       "inverted": false,
       "bidi": true
@@ -204,8 +204,8 @@
   },
   "sdm": {
     "ch1": {
-      "gpio": 14,
-      "rate": 80000000,
+      "gpio": 1,
+      "rate": 800000,
       "density": 0
     },
     "ch2": {
@@ -376,11 +376,11 @@
       "gpio": "GPIO9",
       "rate": "600",
       "bidi": true,
-      "inverted": false
+      "inverted": true
     },
     "device2": {
       "gpio": "GPIO10",
-      "rate": "300",
+      "rate": "600",
       "bidi": true,
       "inverted": false
     },
