@@ -23,6 +23,7 @@ fi
 
 "$PY" -u main_qt.py 2>&1 | tee "$LOG"
 code=${PIPESTATUS[0]}
-[ "$code" -eq 0 ] || fail "The app stopped with an error (code $code).
+case $code in 0|130|143) exit 0 ;; esac   # closed normally, by Ctrl+C or by a kill
+fail "The app stopped with an error (code $code).
 
 $(tail -n 8 "$LOG")"

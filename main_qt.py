@@ -38,6 +38,7 @@ from apps.qt_ina228 import INA228Window
 from apps.qt_esc_control import ESCControlWindow
 from apps.qt_light_control import LightControlWindow
 from apps.qt_control_pad import ControlPadWindow
+from apps.qt_ms5837 import MS5837Window
 from apps.qt_vc288 import VC288Window
 from apps.qt_leakage import LeakageWindow
 from apps.qt_eeprom import EEPROMWindow
@@ -69,6 +70,7 @@ class MainWindow(QMainWindow):
         self._light_window: LightControlWindow | None = None
         self._pad_window: ControlPadWindow | None = None
         self._vc288_window: VC288Window | None = None
+        self._ms5837_window: MS5837Window | None = None
         self._leakage_window: LeakageWindow | None = None
         self._ledc_window: LEDCWindow | None = None
         self._sdm_window:   SDMWindow   | None = None
@@ -210,6 +212,7 @@ class MainWindow(QMainWindow):
         pmic_menu = devices_menu.addMenu("PMIC")
         _win_action("VC288",                self._toggle_vc288,   pmic_menu)
         _win_action("INA228",               self._toggle_ina228,  pmic_menu)
+        _win_action("Depth Sensor",         self._toggle_ms5837,  devices_menu)
         _win_action("Leakage Sensor",       self._toggle_leakage, devices_menu)
 
         # ── Debug ─────────────────────────────────────────────────────────
@@ -280,7 +283,7 @@ class MainWindow(QMainWindow):
         self._serial._on_profile_selected(name)
         for win in self._child_windows:
             if hasattr(win, "reload_from_config"):
-                win.reload_from_config()
+                pool.run_with_fallback(win.reload_from_config, self._report_settings)
 
     def device_window(self, device: str) -> QWidget | None:
         """The (possibly hidden) window that owns *device*, created on demand."""
@@ -289,6 +292,7 @@ class MainWindow(QMainWindow):
             "light":   ("_light_window",   lambda: LightControlWindow(st)),
             "bno085":  ("_bno085_window",  lambda: BNO085Window(st, rp)),
             "mpu6050": ("_mpu6050_window", lambda: MPU6050Window(st, rp)),
+            "ms5837":  ("_ms5837_window",  lambda: MS5837Window(st, rp)),
             "vc288":   ("_vc288_window",   lambda: VC288Window(st, rp)),
             "ina228":  ("_ina228_window",  lambda: INA228Window(st, rp)),
             "leakage": ("_leakage_window", lambda: LeakageWindow(st)),
@@ -298,7 +302,7 @@ class MainWindow(QMainWindow):
         if attr is None:
             return None
         if getattr(self, attr) is None:
-            setattr(self, attr, self._open_win(factory()))
+            setattr(self, attr, self._open_win(factory))
             if self._pad_window is not None:
                 self._pad_window.set_light_control_app(self._light_window)
                 self._pad_window.set_esc_control_app(self._esc_window)
@@ -354,7 +358,7 @@ class MainWindow(QMainWindow):
             # Sync all open windows to the new profile's values
             for win in self._child_windows:
                 if hasattr(win, "reload_from_config"):
-                    win.reload_from_config()
+                    pool.run_with_fallback(win.reload_from_config, self._report_settings)
             _reload_list(raw_name)
 
         apply_btn.clicked.connect(_apply)
@@ -411,63 +415,67 @@ class MainWindow(QMainWindow):
         self._serial = SerialTerminalWidget()
         self._response_parser = SerialResponseParser(self._serial)
         # Create hidden immediately so hooks are registered before the window opens.
-        self._parser_debug_window = self._open_win(ParserDebugWindow(self._response_parser))
+        self._parser_debug_window = self._open_win(lambda: ParserDebugWindow(self._response_parser))
         QHBoxLayout(root).addWidget(self._serial)
 
     # ------------------------------------------------------------------
     # Toggle helpers — create on first open, show/hide on subsequent clicks
     # ------------------------------------------------------------------
 
-    def _open_win(self, win: QWidget) -> QWidget:
-        """Register a child window so closeEvent and profile reload find it automatically."""
+    def _report_settings(self, text: str) -> None:
+        self._serial.show_message(f"\x1b[33m[Settings] {text}\x1b[0m")
+
+    def _open_win(self, factory) -> QWidget:
+        """Create a child window and register it so closeEvent and profile reload find it."""
+        win = pool.run_with_fallback(factory, self._report_settings)
         win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self._child_windows.append(win)
         return win
 
     def _toggle_dshot(self) -> None:
         if self._dshot_window is None:
-            self._dshot_window = self._open_win(DShotWindow(self._serial))
+            self._dshot_window = self._open_win(lambda: DShotWindow(self._serial))
         if self._pad_window is not None:
             self._pad_window.set_dshot_app(self._dshot_window)
         self._toggle_win(self._dshot_window)
 
     def _toggle_bdshot(self) -> None:
         if self._bdshot_window is None:
-            self._bdshot_window = self._open_win(BDShotWindow(self._serial, self._response_parser))
+            self._bdshot_window = self._open_win(lambda: BDShotWindow(self._serial, self._response_parser))
         if self._pad_window is not None:
             self._pad_window.set_bdshot_app(self._bdshot_window)
         self._toggle_win(self._bdshot_window)
 
     def _toggle_terminal_config(self) -> None:
         if self._terminal_config_window is None:
-            self._terminal_config_window = self._open_win(TerminalConfigWindow(self._serial))
+            self._terminal_config_window = self._open_win(lambda: TerminalConfigWindow(self._serial))
         self._toggle_win(self._terminal_config_window)
 
     def _toggle_com_port(self) -> None:
         if self._com_port_window is None:
-            self._com_port_window = self._open_win(COMPortWindow(self._serial))
+            self._com_port_window = self._open_win(lambda: COMPortWindow(self._serial))
         self._toggle_win(self._com_port_window)
 
     def _toggle_mpu6050(self) -> None:
         if self._mpu6050_window is None:
-            self._mpu6050_window = self._open_win(MPU6050Window(self._serial, self._response_parser))
+            self._mpu6050_window = self._open_win(lambda: MPU6050Window(self._serial, self._response_parser))
         self._toggle_win(self._mpu6050_window)
 
     def _toggle_ina228(self) -> None:
         if self._ina228_window is None:
-            self._ina228_window = self._open_win(INA228Window(self._serial, self._response_parser))
+            self._ina228_window = self._open_win(lambda: INA228Window(self._serial, self._response_parser))
         self._toggle_win(self._ina228_window)
 
     def _toggle_esc(self) -> None:
         if self._esc_window is None:
-            self._esc_window = self._open_win(ESCControlWindow(self._serial))
+            self._esc_window = self._open_win(lambda: ESCControlWindow(self._serial))
         if self._pad_window is not None:
             self._pad_window.set_esc_control_app(self._esc_window)
         self._toggle_win(self._esc_window)
 
     def _toggle_light(self) -> None:
         if self._light_window is None:
-            self._light_window = self._open_win(LightControlWindow(self._serial))
+            self._light_window = self._open_win(lambda: LightControlWindow(self._serial))
         if self._pad_window is not None:
             self._pad_window.set_light_control_app(self._light_window)
         self._toggle_win(self._light_window)
@@ -482,13 +490,13 @@ class MainWindow(QMainWindow):
         # Ensure all ESC backends exist (hidden is fine) so the pad's
         # PWM/DShot/bDShot selector can drive any without opening them first.
         if self._esc_window is None:
-            self._esc_window = self._open_win(ESCControlWindow(self._serial))
+            self._esc_window = self._open_win(lambda: ESCControlWindow(self._serial))
         if self._dshot_window is None:
-            self._dshot_window = self._open_win(DShotWindow(self._serial))
+            self._dshot_window = self._open_win(lambda: DShotWindow(self._serial))
         if self._bdshot_window is None:
-            self._bdshot_window = self._open_win(BDShotWindow(self._serial, self._response_parser))
+            self._bdshot_window = self._open_win(lambda: BDShotWindow(self._serial, self._response_parser))
         if self._pad_window is None:
-            self._pad_window = self._open_win(ControlPadWindow(
+            self._pad_window = self._open_win(lambda: ControlPadWindow(
                 self._serial,
                 light_control_app=self._light_window,
                 esc_control_app=self._esc_window,
@@ -504,57 +512,60 @@ class MainWindow(QMainWindow):
 
     def _toggle_vc288(self) -> None:
         if self._vc288_window is None:
-            self._vc288_window = self._open_win(VC288Window(self._serial, self._response_parser))
+            self._vc288_window = self._open_win(lambda: VC288Window(self._serial, self._response_parser))
         self._toggle_win(self._vc288_window)
+
+    def _toggle_ms5837(self) -> None:
+        self._toggle_win(self.device_window("ms5837"))
 
     def _toggle_leakage(self) -> None:
         if self._leakage_window is None:
-            self._leakage_window = self._open_win(LeakageWindow(self._serial))
+            self._leakage_window = self._open_win(lambda: LeakageWindow(self._serial))
         self._toggle_win(self._leakage_window)
 
     def _toggle_ledc(self) -> None:
         if self._ledc_window is None:
-            self._ledc_window = self._open_win(LEDCWindow(self._serial, self._response_parser))
+            self._ledc_window = self._open_win(lambda: LEDCWindow(self._serial, self._response_parser))
         self._toggle_win(self._ledc_window)
 
     def _toggle_sdm(self) -> None:
         if self._sdm_window is None:
-            self._sdm_window = self._open_win(SDMWindow(self._serial, self._response_parser))
+            self._sdm_window = self._open_win(lambda: SDMWindow(self._serial, self._response_parser))
         self._toggle_win(self._sdm_window)
 
     def _toggle_tasks(self) -> None:
         if self._tasks_window is None:
-            self._tasks_window = self._open_win(TasksWindow(self._serial, self._response_parser))
+            self._tasks_window = self._open_win(lambda: TasksWindow(self._serial, self._response_parser))
         self._toggle_win(self._tasks_window)
 
     def _toggle_events(self) -> None:
         if self._events_window is None:
-            self._events_window = self._open_win(EventWindow(self._serial, self._response_parser))
+            self._events_window = self._open_win(lambda: EventWindow(self._serial, self._response_parser))
         self._toggle_win(self._events_window)
 
     def _toggle_imu2(self) -> None:
         if self._imu2_window is None:
-            self._imu2_window = self._open_win(IMUPlotter2Window(self._serial, self._response_parser))
+            self._imu2_window = self._open_win(lambda: IMUPlotter2Window(self._serial, self._response_parser))
         self._toggle_win(self._imu2_window)
 
     def _toggle_am32(self) -> None:
         if self._am32_window is None:
-            self._am32_window = self._open_win(AM32Window(self._serial, self._response_parser))
+            self._am32_window = self._open_win(lambda: AM32Window(self._serial, self._response_parser))
         self._toggle_win(self._am32_window)
 
     def _toggle_bno085(self) -> None:
         if self._bno085_window is None:
-            self._bno085_window = self._open_win(BNO085Window(self._serial, self._response_parser))
+            self._bno085_window = self._open_win(lambda: BNO085Window(self._serial, self._response_parser))
         self._toggle_win(self._bno085_window)
 
     def _toggle_eeprom(self) -> None:
         if self._eeprom_window is None:
-            self._eeprom_window = self._open_win(EEPROMWindow(self._serial, self._response_parser))
+            self._eeprom_window = self._open_win(lambda: EEPROMWindow(self._serial, self._response_parser))
         self._toggle_win(self._eeprom_window)
 
     def _toggle_gpio(self) -> None:
         if self._gpio_window is None:
-            self._gpio_window = self._open_win(GPIOWindow(self._serial, self._response_parser))
+            self._gpio_window = self._open_win(lambda: GPIOWindow(self._serial, self._response_parser))
         self._toggle_win(self._gpio_window)
 
     def _toggle_parser_debug(self) -> None:
@@ -591,6 +602,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._save_all_configs()
+        if self._pad_window is not None:
+            self._pad_window.close_camera_view()
         for win in self._child_windows:
             win.close()
         self._serial.close()

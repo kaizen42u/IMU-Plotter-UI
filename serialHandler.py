@@ -171,12 +171,11 @@ class serialHandler:
                         break
 
                 if line:
-                    try:
-                        reading = line.decode("utf-8").rstrip("\n")
-                        if self.line_received_callback:
-                            self.line_received_callback(reading)
-                    except UnicodeDecodeError as err:
-                        self.log(f"Bad serial data: {err}")
+                    # One bad byte must not lose the line: it may be the reply
+                    # that a command is waiting for.
+                    reading = line.decode("utf-8", errors="replace").rstrip("\n")
+                    if self.line_received_callback:
+                        self.line_received_callback(reading)
                 else:
                     sleep(self.timeout)
             print("Serial port read thread exiting")

@@ -279,6 +279,10 @@ class ControlPadWindow(QWidget):
         view.activateWindow()
         view.setFocus()
 
+    def close_camera_view(self) -> None:
+        if self._camera_view is not None:
+            self._camera_view.close()
+
     def _on_recording_toggled(self, on: bool) -> None:
         self._save_setting("record", on)
 
@@ -498,9 +502,7 @@ class ControlPadWindow(QWidget):
         self._update_src_status()
 
     def closeEvent(self, event) -> None:
-        if self._camera_view is not None:
-            self._camera_view.close()
-        self._save_custom_power()
+        self._save_custom_power()   # the camera view stays open and keeps working
         super().closeEvent(event)
 
 

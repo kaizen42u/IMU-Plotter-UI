@@ -4,13 +4,14 @@ Telemetry keeps the latest robot readings; paint_overlay() draws them.
 """
 
 import time
-from math import asin, atan2, cos, degrees, radians, sin
+from math import asin, atan2, cos, degrees, isfinite, radians, sin
 
 from PySide6.QtCore import QLineF, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPen
 
 _STALE_S = 2.0         # older readings are shown as "--"
 _AUTO_STOP_S = 6.0     # keep that warning up this long after the link is back
+_MIN_VOLTS = 9.0       # shown red below this, or while the robot holds back its thrusters
 _LINK_STALE_S = 1.5    # nothing at all for this long: warn
 # Opaque, or the dark edge shows through and smears small text.
 _TEXT = QColor(255, 255, 255)
@@ -75,20 +76,33 @@ class Telemetry(QObject):
         self._last_any = 0.0
         self._auto_stop_until = 0.0
 
+        # They raise on anything unusable, and the reading is then skipped.
+        def number(text):
+            value = float(text)
+            if not isfinite(value):
+                raise ValueError(text)
+            return value
+
         def one(text):
-            return float(text.split()[0])
+            return number(text.split()[0])
 
         def second(text):                # "<device> <value> <unit>"
-            return float(text.split()[1])
+            return number(text.split()[1])
 
         def three(text):
-            return tuple(float(v) for v in text.split()[:3])
+            a, b, c = text.split()[:3]
+            # Degrees: anything bigger is garbage and would only cost precision.
+            return tuple(number(v) % 360 if abs(number(v)) > 360 else number(v) for v in (a, b, c))
+
+        def leak(text):
+            state, fault = text.split()[2:4]
+            return int(state), int(fault)
 
         for event, name, convert in (
             ("0x10", "attitude", three),                           # BNO085
             ("0x12", "compass", lambda t: int(t.split()[0])),      # 0 unreliable .. 3 high
             ("0x18", "attitude", three),                           # MPU6050
-            ("0x30", "leak", lambda t: tuple(int(v) for v in t.split()[2:4])),
+            ("0x30", "leak", leak),
             ("0x50", "depth", one),
             ("0x51", "water_temp", one),
             ("0x60", "volts", one),                                # VC288
@@ -97,7 +111,9 @@ class Telemetry(QObject):
             ("0x71", "amps", lambda t: second(t) / 1000),
         ):
             terminal.register_event_callback(event, self._handler(name, convert))
+        terminal.register_event_callback("0x80", self._on_erpm)       # bidirectional DShot
         terminal.register_event_callback("0x90", self._on_auto_stop)
+        terminal.register_event_callback("0x91", self._handler("power_limited", lambda t: t.split()[0] == "1"))
         terminal.register_connection_state_callback(self._on_connection)
 
     def _handler(self, name, convert):
@@ -108,6 +124,13 @@ class Telemetry(QObject):
             except (ValueError, IndexError):
                 pass   # a garbled line; the value simply goes stale
         return on_event
+
+    def _on_erpm(self, _timestamp: str, data: str) -> None:
+        try:
+            motor, erpm = (int(v) for v in data.split()[:2])
+        except ValueError:
+            return
+        self._values[f"erpm{motor}"] = (time.monotonic(), erpm)
 
     def _on_auto_stop(self, _timestamp: str, data: str) -> None:
         stopped = data.strip() == "1"
@@ -204,8 +227,8 @@ def _heading(d: _Pen, cx, y, heading) -> None:
     d.lines([QLineF(cx, y, cx, y + 14 * u)], _CAUTION, 3)
 
 
-def _motors(d: _Pen, x, y, levels) -> None:
-    """Commanded power: bars grow up for forward and down for reverse."""
+def _motors(d: _Pen, x, y, levels, erpms) -> None:
+    """Commanded power: bars grow up for forward and down for reverse. eRPM below if known."""
     u, half, w, gap = d.u, 34 * d.u, 14 * d.u, 46 * d.u
     for i, level in enumerate(levels):
         cx = x + gap * i + gap / 2
@@ -218,6 +241,14 @@ def _motors(d: _Pen, x, y, levels) -> None:
         d.lines([QLineF(cx - w * .8, y, cx + w * .8, y)], _DIM, 1.2)
         d.text(cx, y - half - 12 * u, f"M{i + 1}", 12, "c", _DIM, False)
         d.text(cx, y + half + 12 * u, f"{level}%", 13, "c")
+        if erpms[i] is not None:
+            d.text(cx, y + half + 29 * u, _short(erpms[i]), 12, "c", _DIM)
+    if any(e is not None for e in erpms):
+        d.text(x + gap * len(levels) + 4 * u, y + half + 29 * u, "eRPM", 11, "l", _DIM, False)
+
+
+def _short(n: int) -> str:
+    return str(n) if n < 1000 else f"{n / 1000:.1f}k" if n < 99950 else f"{n / 1000:.0f}k"
 
 
 def _fmt(value, spec: str, unit: str) -> str:
@@ -256,12 +287,13 @@ def paint_overlay(painter: QPainter, rect: QRectF, data: Telemetry, level,
 
     volts, amps = data.get("volts"), data.get("amps")
     watts = volts * amps if volts is not None and amps is not None else None
-    d.text(left, cy - 14 * u, _fmt(volts, ".1f", "V"), 30)
+    low_volts = data.get("power_limited") or (volts is not None and volts < _MIN_VOLTS)
+    d.text(left, cy - 14 * u, _fmt(volts, ".1f", "V"), 30, "l", _WARN if low_volts else _TEXT)
     d.text(left, cy + 18 * u, _fmt(amps, ".2f", "A"), 17)
     d.text(left, cy + 46 * u, _fmt(watts, ".0f", "W"), 17)
 
     low = rect.bottom() - 130 * u   # clear of the control bar
-    _motors(d, left - 10 * u, low, motors)
+    _motors(d, left - 10 * u, low, motors, [data.get(f"erpm{i + 1}") for i in range(len(motors))])
     d.text(right, low + 46 * u, "LIGHT --" if light is None else f"LIGHT {light}%", 15, "r")
 
     warnings = [(t, _WARN) for t in (data.link(),) if t]

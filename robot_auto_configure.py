@@ -15,7 +15,6 @@ import re
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
-from config_store import pool
 from configManager import list_config_profiles
 
 _STEP_TIMEOUT_MS = 12000
@@ -151,13 +150,6 @@ class AutoConfigurator(QObject):
         self._start_step(run, step, done)
 
     def _start_step(self, run: int, step: str, done) -> None:
-        if step == "ms5837":   # no window of its own
-            cfg = pool.section("ms5837", defaults={"scl_gpio": "GPIO41", "sda_gpio": "GPIO40"})
-            pins = f"{cfg.scl_gpio} {cfg.sda_gpio}".replace("GPIO", "")
-            self._ask(run, "ms5837 deinit", lambda *_: self._ask(
-                run, f"ms5837 init {pins}", lambda _l, status: done(status == "OK")))
-            return
-
         win = self._main.device_window(step)
         if win is None:
             done(False)
