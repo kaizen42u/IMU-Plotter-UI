@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from PySide6.QtCore import QLoggingCategory, Qt, QTimer
 from PySide6.QtGui import QAction
+from PySide6.QtMultimedia import QMediaDevices
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -25,6 +26,8 @@ from PySide6.QtWidgets import (
 )
 
 from configManager import get_active_config_path, list_config_profiles
+from app_paths import APP_DIR
+from window_fit import fit_to_screen
 from config_store import auto_configure_enabled, pool, set_auto_configure_enabled
 from robot_auto_configure import AutoConfigurator
 from serial_response_parser import SerialResponseParser
@@ -39,6 +42,8 @@ from apps.qt_esc_control import ESCControlWindow
 from apps.qt_light_control import LightControlWindow
 from apps.qt_control_pad import ControlPadWindow
 from apps.qt_ms5837 import MS5837Window
+from apps.qt_camera_settings import CameraSettingsWindow
+from apps.video_surface import graphics_ok
 from apps.qt_vc288 import VC288Window
 from apps.qt_leakage import LeakageWindow
 from apps.qt_eeprom import EEPROMWindow
@@ -71,6 +76,7 @@ class MainWindow(QMainWindow):
         self._pad_window: ControlPadWindow | None = None
         self._vc288_window: VC288Window | None = None
         self._ms5837_window: MS5837Window | None = None
+        self._camera_window: CameraSettingsWindow | None = None
         self._leakage_window: LeakageWindow | None = None
         self._ledc_window: LEDCWindow | None = None
         self._sdm_window:   SDMWindow   | None = None
@@ -213,6 +219,7 @@ class MainWindow(QMainWindow):
         _win_action("VC288",                self._toggle_vc288,   pmic_menu)
         _win_action("INA228",               self._toggle_ina228,  pmic_menu)
         _win_action("Depth Sensor",         self._toggle_ms5837,  devices_menu)
+        _win_action("Camera Settings",      self._toggle_camera,  devices_menu)
         _win_action("Leakage Sensor",       self._toggle_leakage, devices_menu)
 
         # ── Debug ─────────────────────────────────────────────────────────
@@ -371,8 +378,7 @@ class MainWindow(QMainWindow):
                 return
             name = name.strip()
             fname = name if name.endswith(".json") else name + ".json"
-            from pathlib import Path
-            profiles_dir = Path(__file__).parent / "profiles"
+            profiles_dir = APP_DIR / "profiles"
             profiles_dir.mkdir(exist_ok=True)
             dest = profiles_dir / fname
             if dest.exists():
@@ -503,6 +509,7 @@ class MainWindow(QMainWindow):
                 dshot_app=self._dshot_window,
                 bdshot_app=self._bdshot_window,
             ))
+            self._pad_window.camera_settings_requested.connect(self._toggle_camera)
         else:
             self._pad_window.set_light_control_app(self._light_window)
             self._pad_window.set_esc_control_app(self._esc_window)
@@ -514,6 +521,11 @@ class MainWindow(QMainWindow):
         if self._vc288_window is None:
             self._vc288_window = self._open_win(lambda: VC288Window(self._serial, self._response_parser))
         self._toggle_win(self._vc288_window)
+
+    def _toggle_camera(self) -> None:
+        if self._camera_window is None:
+            self._camera_window = self._open_win(CameraSettingsWindow)
+        self._toggle_win(self._camera_window)
 
     def _toggle_ms5837(self) -> None:
         self._toggle_win(self.device_window("ms5837"))
@@ -576,6 +588,7 @@ class MainWindow(QMainWindow):
         if win.isVisible():
             win.hide()
         else:
+            fit_to_screen(win)
             win.show()
             win.raise_()
             win.activateWindow()
@@ -652,7 +665,11 @@ def main() -> None:
         QMessageBox.information(None, "IMU Plotter UI", "The app is already open.")
         return
     win = MainWindow()
+    fit_to_screen(win)
     win.show()
+    # Windows takes over a second to list the cameras; not while someone is driving.
+    media = QMediaDevices(win)
+    QTimer.singleShot(0, lambda: (media.videoInputs(), graphics_ok()))
     sys.exit(app.exec())
 
 

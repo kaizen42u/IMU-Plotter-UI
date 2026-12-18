@@ -3,4 +3,6 @@
 /.venv-win
 /session_logs
 /recordings
-# /savedata
+# /savedata/build
+/dist
+*.spec

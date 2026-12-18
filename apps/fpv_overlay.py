@@ -261,7 +261,7 @@ def _fmt(value, spec: str, unit: str) -> str:
 
 
 def paint_overlay(painter: QPainter, rect: QRectF, data: Telemetry, level,
-                  motors: list[int], light: int | None) -> None:
+                  motors: list[int], light: int | None, auto_light: bool = False) -> None:
     """*motors*: commanded percent; *light*: percent, or None when not set up."""
     u = min(rect.width() / 1920, rect.height() / 1080) * 1.35
     d = _Pen(painter, u)
@@ -295,6 +295,8 @@ def paint_overlay(painter: QPainter, rect: QRectF, data: Telemetry, level,
     low = rect.bottom() - 130 * u   # clear of the control bar
     _motors(d, left - 10 * u, low, motors, [data.get(f"erpm{i + 1}") for i in range(len(motors))])
     d.text(right, low + 46 * u, "LIGHT --" if light is None else f"LIGHT {light}%", 15, "r")
+    if auto_light:
+        d.text(right, low + 66 * u, "AUTO", 12, "r", _DIM, False)
 
     warnings = [(t, _WARN) for t in (data.link(),) if t]
     leak = data.get("leak")

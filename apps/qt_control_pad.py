@@ -2,8 +2,9 @@
 
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QKeyEvent
+from PySide6.QtMultimedia import QMediaDevices
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -18,8 +19,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from audio_monitor import AudioMonitor, microphones
+from audio_monitor import AudioMonitor, match_microphone, microphones
 from apps.fpv_overlay import Telemetry
+from apps.auto_control import AutoControl, auto_light_on
 from apps.qt_camera_view import CameraView, camera_names, default_camera
 from config_store import pool
 from qt_spinbox import HDoubleSpinBox
@@ -44,6 +46,8 @@ def _styled_btn(text: str, kind: str, w: int = 100, h: int = 70) -> QPushButton:
 
 
 class ControlPadWindow(QWidget):
+    camera_settings_requested = Signal()
+
     def __init__(
         self,
         serial_terminal,
@@ -56,12 +60,14 @@ class ControlPadWindow(QWidget):
         super().__init__(parent)
         self.setWindowTitle("Control Pad")
         self.serial_terminal = serial_terminal
-        self.light_control_app = light_control_app
+        self.light_control_app = None
+        self.set_light_control_app(light_control_app)
         self.esc_control_app = esc_control_app   # PWM ESC backend
         self.dshot_app = dshot_app               # DShot backend
         self.bdshot_app = bdshot_app             # bidirectional DShot backend
         self._custom_power: dict[str, list[float]] = {}
         self._camera_view: CameraView | None = None
+        self._auto: AutoControl | None = None
         self._telemetry = Telemetry(serial_terminal, self)
         # Which backend the pad drives: "pwm", "dshot", or "bdshot".
         self._esc_source: str = getattr(_cfg, "esc_source", None) or "pwm"
@@ -115,6 +121,8 @@ class ControlPadWindow(QWidget):
         self._camera_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._camera_combo.setMinimumWidth(160)
         self._camera_combo.textActivated.connect(self._on_camera_chosen)
+        self._video_devices = QMediaDevices(self)
+        self._video_devices.videoInputsChanged.connect(self._refresh_cameras)
         opts_row.addWidget(self._camera_combo)
         self._camera_btn = QPushButton("Camera View")
         self._camera_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -219,12 +227,14 @@ class ControlPadWindow(QWidget):
         combo = self._audio_combo
         combo.clear()
         combo.addItem("Off", "")
-        for mic_id, name in microphones():
+        mics = microphones()
+        for mic_id, name in mics:
             combo.addItem(name, mic_id)
             combo.setItemData(combo.count() - 1, name, Qt.ItemDataRole.ToolTipRole)
-        if combo.findData(saved) < 0:
-            combo.addItem("Saved mic (not connected)", saved)   # resumes on replug
-        combo.setCurrentIndex(combo.findData(saved))
+        shown = match_microphone(saved, mics) or saved
+        if combo.findData(shown) < 0:
+            combo.addItem("Saved mic (not connected)", shown)   # resumes on replug
+        combo.setCurrentIndex(combo.findData(shown))
         in_use = self.isVisible() or self._camera_view is not None
         self._audio.play(saved if in_use else "")
 
@@ -264,7 +274,7 @@ class ControlPadWindow(QWidget):
             ("Light +  O", self._increase_light, ""),
             ("Light −  L", self._decrease_light, ""),
         ]
-        view = CameraView(self, controls, self._camera_combo.currentText(),
+        view = CameraView(self, controls, _cfg.camera or "",
                           _cfg.audio or "", _cfg.record is not False,
                           self._telemetry, _cfg.info is not False, _cfg.level)
         view.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -273,6 +283,11 @@ class ControlPadWindow(QWidget):
         view.info_toggled.connect(lambda on: self._save_setting("info", on))
         view.level_set.connect(lambda angles: self._save_setting("level", angles))
         view.closed.connect(self._on_camera_view_closed)
+        view.settings_requested.connect(self.camera_settings_requested)
+        self._auto = AutoControl(lambda: self.light_control_app, view.set_look, view)
+        view.started.connect(self._auto.camera_started)
+        view.frame_shown.connect(self._auto.on_frame)
+        view.closed.connect(self._auto.stop)
         self._camera_view = view
         self._refresh_audio()
         view.showFullScreen()
@@ -298,8 +313,16 @@ class ControlPadWindow(QWidget):
     def light_percent(self) -> int | None:
         return self.light_control_app.percent() if self.light_control_app else None
 
+    def auto_light(self) -> bool:
+        return auto_light_on()
+
+    def _on_light_by_hand(self) -> None:
+        if self._auto is not None:
+            self._auto.light_taken_over()
+
     def _on_camera_view_closed(self) -> None:
         self._camera_view = None
+        self._auto = None
         self._refresh_audio()
         self.setFocus()
 
@@ -487,6 +510,8 @@ class ControlPadWindow(QWidget):
 
     # ------------------------------------------------------------------
     def set_light_control_app(self, app) -> None:
+        if app is not None and app is not self.light_control_app:
+            app.user_changed.connect(self._on_light_by_hand)
         self.light_control_app = app
 
     def set_esc_control_app(self, app) -> None:

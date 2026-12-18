@@ -3,17 +3,24 @@
 Moving the mouse shows a slim bar of controls at the bottom for a few seconds.
 """
 
+import ctypes
+import sys
 import time
 
 from PySide6.QtCore import QEvent, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QPainter
 from PySide6.QtMultimedia import QAudioInput, QCamera, QMediaCaptureSession, QMediaDevices, QVideoSink
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QBoxLayout, QComboBox, QHBoxLayout, QLabel, QLayout, QPushButton, QVBoxLayout, QWidget,
+)
 
 from apps.fpv_overlay import paint_overlay
+from apps.video_surface import VideoSurface, graphics_ok
 from audio_monitor import find_microphone
 from camera_recorder import CameraRecorder
 
+_STALL_S = 5     # restart a camera that sends no picture for this long
+_MIC_WAIT_S = 4  # after a reconnect, how long a recording waits for the microphone
 _BAR_MS = 3000   # how long the bar stays after the mouse stops
 _STYLE = """
 #bar { background: rgba(0, 0, 0, 150); border-radius: 8px; }
@@ -33,12 +40,18 @@ def camera_names() -> list[str]:
     return [c.description() for c in QMediaDevices.videoInputs()]
 
 
+def match_camera(names: list[str], saved: str | None) -> str:
+    """The attached camera that *saved* means, or ""."""
+    if not saved or saved in names:
+        return saved or ""
+    product = saved.split(":")[0]   # Linux says "DH Camera: DH Camera", Windows "DH Camera"
+    return next((n for n in names if n.split(":")[0] == product), "")
+
+
 def default_camera(names: list[str], saved: str | None) -> str:
     """Saved choice if attached, else the first camera that isn't the laptop's own."""
-    if saved in names:
-        return saved
     external = [n for n in names if "integrated" not in n.lower()]
-    return (external or names or [""])[0]
+    return match_camera(names, saved) or (external or names or [""])[0]
 
 
 def _best_format(device):
@@ -60,6 +73,9 @@ class CameraView(QWidget):
     camera_selected = Signal(str)
     recording_toggled = Signal(bool)
     info_toggled = Signal(bool)
+    settings_requested = Signal()
+    started = Signal(str)        # the camera sends pictures
+    frame_shown = Signal(object)
     level_set = Signal(object)   # IMU angles while level, or None
 
     def __init__(self, pad, controls, camera: str, mic_id: str, record: bool,
@@ -75,6 +91,10 @@ class CameraView(QWidget):
         self._level = level
         self._frame = None
         self._message = ""
+        self._preferred = camera   # switch to this one whenever it is attached
+        self._using = ""
+        self._started_at = 0.0
+        self._had_mic = False
         self._camera: QCamera | None = None
         self._session = QMediaCaptureSession(self)
         self._sink = QVideoSink(self)
@@ -83,17 +103,28 @@ class CameraView(QWidget):
         self._recorder = CameraRecorder(self._session, self)
         self._devices = QMediaDevices(self)
         self._devices.videoInputsChanged.connect(self._on_devices_changed)
+        self._devices.audioInputsChanged.connect(self._on_mics_changed)
+
+        self._surface = None
+        if graphics_ok():
+            self._surface = VideoSurface(self, self._paint_info)
+            self._surface.failed.connect(self._on_graphics_failed, Qt.ConnectionType.QueuedConnection)
+            self._surface.lower()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
+        # The bar must never stretch the window past the screen's edge.
+        root.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self._rec_lbl = QLabel("", self, objectName="rec")
         root.addWidget(self._rec_lbl, 0, Qt.AlignmentFlag.AlignRight)
         root.addStretch()
         self._bar = QWidget(self, objectName="bar")
         self._bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        row = QHBoxLayout(self._bar)
-        row.setContentsMargins(8, 4, 8, 4)
-        row.setSpacing(2)
+        self._bar_rows = QBoxLayout(QBoxLayout.Direction.LeftToRight, self._bar)
+        self._bar_rows.setContentsMargins(8, 4, 8, 4)
+        self._bar_rows.setSpacing(2)
+        drive_row, view_row = QHBoxLayout(), QHBoxLayout()   # one line, or two if too wide
+        row = drive_row
 
         def add(text: str, slot, name: str = "") -> QPushButton:
             btn = QPushButton(text, objectName=name)
@@ -104,7 +135,7 @@ class CameraView(QWidget):
 
         for text, slot, name in controls:
             add(text, slot, name)
-        row.addSpacing(16)
+        row = view_row
         self._combo = QComboBox()
         self._combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         row.addWidget(self._combo)
@@ -113,7 +144,12 @@ class CameraView(QWidget):
         self._level_btn.setToolTip("Only if the IMU is mounted at an angle: put the robot level, then click.\n"
                                    "Makes the horizon flat and the heading 0. Click again to undo.")
         self._rec_btn = add("", self._toggle_recording)
+        add("Adjust", self.settings_requested.emit)
         add("Exit  Esc", self.close)
+        for r in (drive_row, view_row):
+            r.setSpacing(2)
+            self._bar_rows.addLayout(r)
+            self._bar_rows.setAlignment(r, Qt.AlignmentFlag.AlignCenter)
         root.addWidget(self._bar, 0, Qt.AlignmentFlag.AlignHCenter)
         self.setStyleSheet(_STYLE)
         # Nothing in the bar may move when a label changes or a button hides.
@@ -141,9 +177,8 @@ class CameraView(QWidget):
         self._show_bar()
         self._update_info_btn()
 
-        self._fill_combo(camera)
         self._combo.currentTextChanged.connect(self._on_combo)
-        self._start(self._combo.currentText())
+        self._on_devices_changed()
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -156,13 +191,35 @@ class CameraView(QWidget):
             widths.append(btn.sizeHint().width())
         btn.setFixedWidth(max(widths))
 
-    def _fill_combo(self, wanted: str) -> None:
-        names = camera_names()
+    def _fill_combo(self, names: list[str], current: str) -> None:
         self._combo.blockSignals(True)
         self._combo.clear()
         self._combo.addItems(names)
-        self._combo.setCurrentText(default_camera(names, wanted))
+        if current and current not in names:
+            self._combo.addItem(current)   # unplugged, but still the one we wait for
+        self._combo.setCurrentText(current)
         self._combo.blockSignals(False)
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if sys.platform == "win32" and self._surface is not None:
+            QTimer.singleShot(0, self._share_screen)   # Qt sets its own size after this event
+
+    def _share_screen(self) -> None:
+        """An OpenGL window of exactly the screen's size gets the screen to itself on Windows,
+        and menus or the settings window can stay invisible. One extra row below avoids it."""
+        g, r = self.screen().geometry(), self.screen().devicePixelRatio()
+        ctypes.windll.user32.SetWindowPos(
+            ctypes.c_void_p(int(self.winId())), None, g.x(), g.y(),
+            round(g.width() * r), round(g.height() * r) + 1, 0x14)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._surface is not None:
+            self._surface.setGeometry(self.rect())
+        self._bar_rows.setDirection(QBoxLayout.Direction.LeftToRight)
+        if self._bar.sizeHint().width() > self.width() - 32:
+            self._bar_rows.setDirection(QBoxLayout.Direction.TopToBottom)
 
     def eventFilter(self, obj, event) -> bool:
         if event.type() in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress):
@@ -183,8 +240,11 @@ class CameraView(QWidget):
 
     # ------------------------------------------------------------------
     def _refresh_idle(self) -> None:
-        if self._info and time.monotonic() - self._last_frame_at > 0.3:
+        now = time.monotonic()
+        if self._info and now - self._last_frame_at > 0.3:
             self.update()
+        if self._camera is not None and now - max(self._started_at, self._last_frame_at) > _STALL_S:
+            self._start(self._using)
 
     def _toggle_info(self) -> None:
         self._info = not self._info
@@ -214,26 +274,52 @@ class CameraView(QWidget):
         if not self._record:
             self._recorder.stop()
             self._recorder.error = ""
-        elif self._frame is not None:
-            self._recorder.start()
         self._update_rec_label()
 
+    def _keep_recording(self) -> None:
+        """Start, or start again: a new file can't begin until the last one is closed."""
+        if not self._record or self._frame is None or self._recorder.error:
+            return
+        # The robot's microphone comes back a moment after its camera.
+        if (self._had_mic and self._session.audioInput() is None
+                and time.monotonic() - self._started_at < _MIC_WAIT_S):
+            return
+        self._recorder.start()   # does nothing while one is running
+
     def _update_rec_label(self) -> None:
+        self._keep_recording()
         text = self._recorder.status()
         self._rec_lbl.setText(text)
         self._rec_lbl.setVisible(bool(text))
         self._rec_btn.setText("Stop recording" if self._record else "Record")
 
     def _on_combo(self, name: str) -> None:
+        self._preferred = name
         self.camera_selected.emit(name)
         self._start(name)
 
     def _on_devices_changed(self) -> None:
-        current = self._combo.currentText()
-        self._fill_combo(current)
-        # Restart when our camera vanished, came back, or never started.
-        if self._camera is None or self._combo.currentText() != current or current not in camera_names():
-            self._start(self._combo.currentText())
+        names = camera_names()
+        # A robot that loses power must not leave us on the laptop's webcam: wait for it.
+        wanted = match_camera(names, self._preferred) or self._using or default_camera(names, None)
+        self._fill_combo(names, wanted)
+        if self._camera is None or wanted != self._using or wanted not in names:
+            self._start(wanted)
+
+    def _on_mics_changed(self) -> None:
+        """The robot's microphone can come back after its camera."""
+        if (self._camera is not None and self._session.audioInput() is None
+                and find_microphone(self._mic_id) is not None):
+            if self._recorder.active:
+                self._start(self._using)   # sound can't join a running recording
+            else:
+                self._add_mic()
+
+    def _add_mic(self) -> None:
+        mic = find_microphone(self._mic_id)
+        if mic is not None:
+            self._session.setAudioInput(QAudioInput(mic, self._session))
+            self._had_mic = True
 
     def _stop(self) -> None:
         self._recorder.stop()   # finishes the file; a restart opens a new one
@@ -244,12 +330,16 @@ class CameraView(QWidget):
             self._camera.deleteLater()
             self._camera = None
         self._frame = None
+        if self._surface is not None:
+            self._surface.set_frame(None)
 
     def _start(self, name: str) -> None:
         self._stop()
+        self._using = name
+        self._started_at = time.monotonic()
         device = next((c for c in QMediaDevices.videoInputs() if c.description() == name), None)
         if device is None:
-            self._message = "No camera connected"
+            self._message = f"{name} disconnected, waiting for it…" if name else "No camera connected"
             self.update()
             return
         self._message = f"Starting {name}…"
@@ -259,9 +349,8 @@ class CameraView(QWidget):
             self._camera.setCameraFormat(fmt)
         self._camera.errorOccurred.connect(self._on_error)
         self._session.setCamera(self._camera)
-        mic = find_microphone(self._mic_id)
-        if mic is not None:
-            self._session.setAudioInput(QAudioInput(mic, self._session))
+        self._recorder.error = ""
+        self._add_mic()
         self._camera.start()
         self.update()
 
@@ -276,20 +365,22 @@ class CameraView(QWidget):
             first = self._frame is None
             self._last_frame_at = time.monotonic()
             self._frame = frame   # converted in paintEvent, so late frames are skipped
-            if first and self._record:
-                self._recorder.start()
+            if first:
+                self.started.emit(self._using)
+                self._keep_recording()
+            if self._surface is not None:
+                self._surface.set_frame(frame)
             self.update()
+            self.frame_shown.emit(frame)
 
     # ------------------------------------------------------------------
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
         painter.fillRect(self.rect(), Qt.GlobalColor.black)
+        if self._surface is not None:
+            return
         image = self._frame.toImage() if self._frame is not None else None
-        if image is None or image.isNull():
-            painter.setPen(Qt.GlobalColor.white)
-            painter.drawText(self.rect().adjusted(0, self.height() // 3, 0, 0),
-                             Qt.AlignmentFlag.AlignCenter, self._message)
-        else:
+        if image is not None and not image.isNull():
             size = image.size().scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawImage(
@@ -297,9 +388,35 @@ class CameraView(QWidget):
                        size.width(), size.height()),
                 image,
             )
+        self._paint_info(painter)
+
+    def _paint_info(self, painter: QPainter) -> None:
+        if self._frame is None:
+            painter.setPen(Qt.GlobalColor.white)
+            painter.drawText(self.rect().adjusted(0, self.height() // 3, 0, 0),
+                             Qt.AlignmentFlag.AlignCenter, self._message)
         if self._info:
             paint_overlay(painter, QRectF(self.rect()), self._telemetry, self._level,
-                          self._pad.motor_levels(), self._pad.light_percent())
+                          self._pad.motor_levels(), self._pad.light_percent(), self._pad.auto_light())
+
+    def update(self) -> None:
+        if self._surface is not None:
+            self._surface.update()
+        else:
+            super().update()
+
+    def set_look(self, look) -> None:
+        """Picture filter for the frames to come; without a usable graphics card nothing changes."""
+        if self._surface is not None:
+            self._surface.look = look
+
+    def _on_graphics_failed(self, error: str) -> None:
+        print(f"[Camera] plain drawing, the graphics card can't be used: {error}")
+        if self._surface is not None:
+            self._surface.hide()
+            self._surface.deleteLater()
+            self._surface = None
+            self.update()
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:

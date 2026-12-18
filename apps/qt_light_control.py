@@ -1,6 +1,6 @@
 """Light control window (Qt port of apps/lightControlApp.py)."""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -81,6 +81,8 @@ class _LightValuesDialog(QDialog):
 
 
 class LightControlWindow(QWidget):
+    user_changed = Signal()      # by hand, not by the automatic light
+
     GPIO_OPTIONS = [f"GPIO{i}" for i in range(22)] + [f"GPIO{i}" for i in range(26, 49)]
     FREQUENCY_OPTIONS = ["50Hz","60Hz","100Hz","120Hz","440Hz","1000Hz","10000Hz","44100Hz","48000Hz","96000Hz"]
     GAMMA_OPTIONS = [f"{round(x*0.1,1):.1f}" for x in range(10, 31)]
@@ -106,6 +108,7 @@ class LightControlWindow(QWidget):
         # Gamma-mode slider resolution (number of steps); more = smoother output.
         self._bins = int(getattr(self._cfg, "bins", 64) or 64)
         self._initialized = False
+        self._exact: int | None = None   # set by the automatic light, between slider steps
         self._current_gamma = float(self._gamma_str)
 
         self._dispatcher = SliderDispatcher(serial_terminal, interval_ms=30)
@@ -193,6 +196,8 @@ class LightControlWindow(QWidget):
             label_width=60,
         )
         self._power_slider.setEnabled(False)
+        self._power_slider.user_moved.connect(self.user_changed)
+        self._power_slider.value_changed.connect(self._on_stepped)
         self._power_slider.set_label_style("background: #90EE90; border: 1px inset gray;")
         power_row.addWidget(self._power_slider, stretch=1)
         layout.addLayout(power_row)
@@ -263,6 +268,7 @@ class LightControlWindow(QWidget):
         self._send_command("light set 0")
         self._send_command("light delete")
         self._initialized = False
+        self._exact = None
         self._power_slider.set_value_silent(0)
         self._update_state()
 
@@ -281,21 +287,43 @@ class LightControlWindow(QWidget):
     def _on_connection_changed(self) -> None:
         if not self.serial_terminal.serial.is_connected():
             self._initialized = False   # firmware lost the light config
+            self._exact = None
         self._update_state()
 
     def percent(self) -> int | None:
         """Last commanded brightness, or None before Init."""
         if not self._initialized:
             return None
-        return round(self._level_to_pwm(self._power_slider.value()) * 100 / 256)
+        return round(self.pwm() * 100 / 256)
+
+    def _on_stepped(self, _level: int) -> None:
+        self._exact = None
+
+    def level(self) -> int:
+        return self._power_slider.value()
+
+    def pwm(self) -> int:
+        """Last commanded lamp value, 0..256."""
+        return self._level_to_pwm(self.level()) if self._exact is None else self._exact
+
+    def set_pwm(self, value: int) -> None:
+        """Any of the lamp's 257 values; the slider moves to its nearest step."""
+        if not self._initialized:
+            return
+        levels = range(self._power_slider.maximum() + 1)
+        self._power_slider.set_value_silent(min(levels, key=lambda n: abs(self._level_to_pwm(n) - value)))
+        self._power_slider.send(f"light fadeto {value} {_FADE_RATE} {self._current_gamma:g}", f"{value}/256")
+        self._exact = value
 
     def increase_power(self) -> None:
+        self.user_changed.emit()
         if self._initialized:
             val = self._power_slider.value()
             if val < self._power_slider.maximum():
                 self._power_slider.setValue(val + 1)
 
     def decrease_power(self) -> None:
+        self.user_changed.emit()
         if self._initialized:
             val = self._power_slider.value()
             if val > 0:
@@ -326,6 +354,7 @@ class LightControlWindow(QWidget):
         else:
             self._array_radio.setChecked(True)
         self._apply_slider_range()
+        self._exact = None
         self._power_slider.set_value_silent(0)
 
     def _save_config(self) -> None:

@@ -2,12 +2,13 @@
 
 import shutil
 from datetime import datetime
-from pathlib import Path
 
 from PySide6.QtCore import QObject, QUrl
 from PySide6.QtMultimedia import QMediaFormat, QMediaRecorder
 
-RECORDINGS_DIR = Path(__file__).resolve().parent / "recordings"
+from app_paths import APP_DIR
+
+RECORDINGS_DIR = APP_DIR / "recordings"
 _VIDEO_BIT_RATE = 8_000_000          # about 60 MB a minute
 _MIN_FREE_BYTES = 2_000_000_000
 

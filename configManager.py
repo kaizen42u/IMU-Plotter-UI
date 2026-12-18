@@ -4,13 +4,15 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from app_paths import APP_DIR
+
 
 class ConfigManager:
     """Manages reading and writing application configuration."""
 
-    PROFILES_DIR = Path(__file__).parent / "profiles"
+    PROFILES_DIR = APP_DIR / "profiles"
     DEFAULT_CONFIG_PATH = PROFILES_DIR / "config.json"
-    GLOBAL_STATE_PATH = Path(__file__).parent / "global.json"
+    GLOBAL_STATE_PATH = APP_DIR / "global.json"
 
     def __init__(self, config_path: Optional[Path] = None) -> None:
         """Initialize configuration manager.
@@ -33,14 +35,14 @@ class ConfigManager:
             self._persist_global_state()
 
     def _resolve_default_config_path(self) -> Path:
-        """Resolve default config path, preferring global.json then profiles/default.json."""
+        """Resolve default config path, preferring global.json, then the current robot."""
         persisted_path = self._load_global_state()
         if persisted_path and persisted_path.exists():
             return persisted_path
 
-        default_profile = self.PROFILES_DIR / "default.json"
-        if default_profile.exists():
-            return default_profile
+        for name in ("robot_present.json", "default.json"):
+            if (self.PROFILES_DIR / name).exists():
+                return self.PROFILES_DIR / name
         return self.DEFAULT_CONFIG_PATH
 
     def _load_global_state(self) -> Optional[Path]:
@@ -57,7 +59,7 @@ class ConfigManager:
 
             path = Path(path_value)
             if not path.is_absolute():
-                path = (Path(__file__).parent / path).resolve()
+                path = (APP_DIR / path).resolve()
             return path
         except (json.JSONDecodeError, IOError) as e:
             print(f"Error loading global state: {e}")
@@ -191,7 +193,7 @@ def list_config_profiles() -> Dict[str, Path]:
     Returns:
         Mapping of display names to config file paths.
     """
-    base_dir = Path(__file__).parent
+    base_dir = APP_DIR
     profiles_dir = ConfigManager.PROFILES_DIR
     search_dirs = [profiles_dir] if profiles_dir.exists() else [base_dir]
     candidates: Dict[str, Path] = {}

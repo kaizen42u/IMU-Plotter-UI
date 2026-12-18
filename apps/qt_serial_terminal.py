@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
 )
 
+from app_paths import APP_DIR
 from configManager import get_active_config_path, list_config_profiles
 from config_store import pool, switch_profile
 from serial.tools import list_ports
@@ -283,7 +284,7 @@ class SerialTerminalWidget(QWidget):
 
     def _start_logging(self) -> None:
         try:
-            log_dir = Path("./session_logs")
+            log_dir = APP_DIR / "session_logs"
             log_dir.mkdir(exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             log_path = log_dir / f"{ts}.log"

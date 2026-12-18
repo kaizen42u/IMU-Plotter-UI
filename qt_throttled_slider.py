@@ -109,6 +109,7 @@ class ThrottledSlider(QWidget):
     """
 
     value_changed = Signal(int)
+    user_moved = Signal()
 
     def __init__(
         self,
@@ -133,6 +134,7 @@ class ThrottledSlider(QWidget):
 
         self._slider = QSlider(orientation)
         self._slider.valueChanged.connect(self._on_changed)
+        self._slider.actionTriggered.connect(lambda _: self.user_moved.emit())
         layout.addWidget(self._slider, stretch=1)
 
         self._lbl = QLabel("0")
@@ -181,6 +183,11 @@ class ThrottledSlider(QWidget):
         self._slider.setValue(val)
         self._lbl.setText(self._label_fn(val) if self._label_fn else str(val))
         self._slider.blockSignals(False)
+
+    def send(self, command: str, label: str) -> None:
+        """A command for a value between the slider's steps."""
+        self._lbl.setText(label)
+        self._dispatcher.submit(self._id, command)
 
     def set_label_style(self, style: str) -> None:
         """Apply a stylesheet string to the value label (e.g. background colour)."""

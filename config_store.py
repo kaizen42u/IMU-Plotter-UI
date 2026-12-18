@@ -23,6 +23,8 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
+from app_paths import APP_DIR
+
 
 # ---------------------------------------------------------------------------
 
@@ -175,7 +177,7 @@ class ConfigPool:
 # ---------------------------------------------------------------------------
 
 def _resolve_startup_path() -> Path:
-    base = Path(__file__).parent
+    base = APP_DIR
     global_json = base / 'global.json'
     if global_json.exists():
         try:
@@ -189,7 +191,7 @@ def _resolve_startup_path() -> Path:
                     return p
         except Exception:
             pass
-    for candidate in ('profiles/config2.json', 'profiles/config.json', 'profiles/default.json'):
+    for candidate in ('profiles/robot_present.json', 'profiles/config2.json', 'profiles/config.json', 'profiles/default.json'):
         p = base / candidate
         if p.exists():
             return p
@@ -198,7 +200,7 @@ def _resolve_startup_path() -> Path:
 
 def _read_global() -> dict:
     try:
-        data = json.loads((Path(__file__).parent / 'global.json').read_text())
+        data = json.loads((APP_DIR / 'global.json').read_text())
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -209,7 +211,7 @@ def _update_global(key: str, value) -> None:
     data = _read_global()
     data[key] = value
     try:
-        (Path(__file__).parent / 'global.json').write_text(json.dumps(data, indent=2))
+        (APP_DIR / 'global.json').write_text(json.dumps(data, indent=2))
     except IOError as exc:
         print(f"[Config] could not update global.json: {exc}")
 
