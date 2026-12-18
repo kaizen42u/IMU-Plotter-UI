@@ -248,6 +248,11 @@ class MPU6050Window(QWidget):
             btn.setEnabled(active)
 
     # ------------------------------------------------------------------
+    def reload_from_config(self) -> None:
+        """Sync the widgets from the pool after a profile switch."""
+        self._sda_combo.set_gpio(self._cfg.sda_gpio)
+        self._scl_combo.set_gpio(self._cfg.scl_gpio)
+
     def _save_config(self) -> None:
         self._cfg.sda_gpio = self._sda_combo.currentText()
         self._cfg.scl_gpio = self._scl_combo.currentText()

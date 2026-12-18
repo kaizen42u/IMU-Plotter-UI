@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from configManager import get_active_config_path, list_config_profiles
 from config_store import pool, switch_profile
+from serial.tools import list_ports
 from qt_terminal import AnsiTerminal, _best_mono_font
 from serial_bridge import SerialBridge
 from serialHandler import serialHandler
@@ -106,6 +107,13 @@ class SerialTerminalWidget(QWidget):
         self._bridge.log_message.connect(self._on_log_message)
         self._bridge.ports_changed.connect(self._on_ports_changed)
         self._bridge.disconnected.connect(self._on_disconnected)
+
+        # Motor auto-stop: the firmware zeroes every thruster after 1 s without
+        # this. It runs on the UI thread on purpose, so a frozen UI stops them too.
+        self._heartbeat_timer = QTimer(self)
+        self._heartbeat_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._heartbeat_timer.timeout.connect(self.serial.send_heartbeat)
+        self._heartbeat_timer.start(200)
 
         self._build_ui()
         self._load_profiles()
@@ -279,7 +287,7 @@ class SerialTerminalWidget(QWidget):
             log_dir.mkdir(exist_ok=True)
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             log_path = log_dir / f"{ts}.log"
-            self._log_file = open(log_path, "w")
+            self._log_file = open(log_path, "w", encoding="utf-8")
             self._logging_enabled = True
             self._log_thread = threading.Thread(target=self._log_writer, daemon=True)
             self._log_thread.start()
@@ -378,9 +386,19 @@ class SerialTerminalWidget(QWidget):
             return
         if self.serial.is_connected():
             return
-        port = self._port_combo.currentText()
-        if port and port in self.serial.get_ports():
+        port = self._find_robot_port(self._port)
+        if port:
+            self._port_combo.setCurrentText(port)
             self.connect_from_settings()
+
+    @staticmethod
+    def _find_robot_port(preferred: str) -> str:
+        """*preferred* if attached, else the only attached Espressif board, else ""."""
+        ports = list_ports.comports()
+        if preferred and any(p.device == preferred for p in ports):
+            return preferred
+        boards = [p.device for p in ports if p.vid == 0x303A]
+        return boards[0] if len(boards) == 1 else ""
 
     def _sync_repl(self) -> None:
         """Send a bare newline so the device REPL emits a clean prompt."""
@@ -396,8 +414,6 @@ class SerialTerminalWidget(QWidget):
 
     def _notify_connection_changed(self) -> None:
         connected = self.serial.is_connected()
-        if connected and self._pending_event_enables:
-            self._send_pending_events()
         self.connection_changed.emit(connected)
         for cb in self._connection_callbacks:
             try:
@@ -405,6 +421,10 @@ class SerialTerminalWidget(QWidget):
             except Exception as e:
                 if DEBUG:
                     print(f"[DEBUG][ERROR] connection callback: {e}")
+        # After the callbacks: one of them resets the response parser, which would
+        # abort these commands if they were already in flight.
+        if connected and self._pending_event_enables:
+            self._send_pending_events()
 
     def _on_disconnected(self, port: str) -> None:
         self._update_connect_button()
@@ -443,9 +463,14 @@ class SerialTerminalWidget(QWidget):
             if ports and DEBUG:
                 print(f"[DEBUG][PORT] available: {ports}")
 
-        # When the target port reappears, schedule a debounced reconnect.
-        if self._reconnect_enabled and self._reconnect_port in ports and not connected:
-            self._schedule_reconnect()
+        # When the target port reappears (or a robot turns up under another port
+        # name), schedule a debounced reconnect.
+        if self._reconnect_enabled and not connected:
+            target = self._find_robot_port(self._reconnect_port)
+            if target:
+                self._reconnect_port = target
+                self._port_combo.setCurrentText(target)
+                self._schedule_reconnect()
 
     def _schedule_reconnect(self) -> None:
         """Cancel any pending reconnect timer and start a fresh 1-second debounce.
@@ -610,6 +635,11 @@ class SerialTerminalWidget(QWidget):
             self.send_command(f"event enable {event_id}\n")
         else:
             self._pending_event_enables.add(event_id)
+
+    def enable_registered_events(self) -> None:
+        """Re-enable every event the UI listens to (a rebooted board forgets them)."""
+        for event_id in list(self._event_callbacks):
+            self._enable_event(event_id)
 
     def _send_pending_events(self) -> None:
         for hex_id in self._pending_event_enables:

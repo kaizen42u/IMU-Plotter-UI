@@ -1,0 +1,6 @@
+# What main_qt.py needs. run.sh and run.bat install these on first start.
+PySide6==6.11.1
+pyqtgraph==0.14.0
+pyserial==3.5
+PyOpenGL==3.1.10
+numpy>=2.2

@@ -6,7 +6,7 @@ import os
 # Ensure project root is on the path so app modules import correctly
 sys.path.insert(0, os.path.dirname(__file__))
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QLoggingCategory, Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
@@ -25,7 +25,8 @@ from PySide6.QtWidgets import (
 )
 
 from configManager import get_active_config_path, list_config_profiles
-from config_store import pool
+from config_store import auto_configure_enabled, pool, set_auto_configure_enabled
+from robot_auto_configure import AutoConfigurator
 from serial_response_parser import SerialResponseParser
 from apps.qt_serial_terminal import SerialTerminalWidget
 from apps.qt_com_port import COMPortWindow
@@ -84,6 +85,9 @@ class MainWindow(QMainWindow):
         self._bdshot_window: BDShotWindow | None = None
 
         self._build_ui()
+        self._auto_config = AutoConfigurator(self, self._serial, self._response_parser)
+        self._auto_config.enabled = auto_configure_enabled()
+        self._serial.register_event_callback("0x90", self._on_motor_auto_stop)
         self._build_menu()
         # Sync every checkable menu action to the terminal's actual state (loaded
         # from the profile). Otherwise a mismatch (e.g. logging on at boot but the
@@ -140,6 +144,13 @@ class MainWindow(QMainWindow):
 
         conn_menu.addSeparator()
 
+        self._act_auto_config = QAction("Auto Configure", self, checkable=True)
+        self._act_auto_config.setChecked(self._auto_config.enabled)
+        self._act_auto_config.setToolTip(
+            "On connect: identify the robot, load its profile and set up its hardware")
+        self._act_auto_config.toggled.connect(self._set_auto_configure)
+        conn_menu.addAction(self._act_auto_config)
+
         self._act_autoscroll = QAction("Auto Scroll", self, checkable=True)
         self._act_autoscroll.setChecked(True)
         self._act_autoscroll.triggered.connect(
@@ -176,6 +187,7 @@ class MainWindow(QMainWindow):
 
         _win_action("IMU Plotter",          self._toggle_imu2)
         _win_action("Control Pad",          self._toggle_pad)
+        _win_action("Camera View",          self._open_camera_view)
 
         # ── Peripheral ────────────────────────────────────────────────────
         periph_menu = mb.addMenu("&Peripheral")
@@ -239,6 +251,59 @@ class MainWindow(QMainWindow):
 
     def _sync_echo_action(self, checked: bool) -> None:
         self._serial._show_echo = checked
+
+    # ── Auto configure ────────────────────────────────────────────────────
+
+    def _set_auto_configure(self, enabled: bool) -> None:
+        set_auto_configure_enabled(enabled)
+        self._auto_config.set_enabled(enabled)
+
+    def _on_motor_auto_stop(self, _timestamp: str, data: str) -> None:
+        if data.strip() == "1":
+            for win in (self._esc_window, self._dshot_window, self._bdshot_window):
+                if win is not None:
+                    win.show_stopped()
+            text = "motors auto-stopped: heartbeat lost"
+        else:
+            text = "heartbeat restored, motors stay stopped until you drive again"
+        self._serial.show_message(f"\x1b[31m[Auto-stop] {text}\x1b[0m")
+
+    def apply_profile(self, name: str) -> None:
+        """Switch to profile *name* and sync every open window to it."""
+        path = self._serial._profile_paths.get(name)
+        if path is None or (pool.active_path and path.resolve() == pool.active_path.resolve()):
+            return
+        self._save_all_configs()   # window edits belong to the outgoing profile
+        self._serial._profile_combo.blockSignals(True)
+        self._serial._profile_combo.setCurrentText(name)
+        self._serial._profile_combo.blockSignals(False)
+        self._serial._on_profile_selected(name)
+        for win in self._child_windows:
+            if hasattr(win, "reload_from_config"):
+                win.reload_from_config()
+
+    def device_window(self, device: str) -> QWidget | None:
+        """The (possibly hidden) window that owns *device*, created on demand."""
+        st, rp = self._serial, self._response_parser
+        attr, factory = {
+            "light":   ("_light_window",   lambda: LightControlWindow(st)),
+            "bno085":  ("_bno085_window",  lambda: BNO085Window(st, rp)),
+            "mpu6050": ("_mpu6050_window", lambda: MPU6050Window(st, rp)),
+            "vc288":   ("_vc288_window",   lambda: VC288Window(st, rp)),
+            "ina228":  ("_ina228_window",  lambda: INA228Window(st, rp)),
+            "leakage": ("_leakage_window", lambda: LeakageWindow(st)),
+            "bdshot":  ("_bdshot_window",  lambda: BDShotWindow(st, rp)),
+            "esc":     ("_esc_window",     lambda: ESCControlWindow(st)),
+        }.get(device, (None, None))
+        if attr is None:
+            return None
+        if getattr(self, attr) is None:
+            setattr(self, attr, self._open_win(factory()))
+            if self._pad_window is not None:
+                self._pad_window.set_light_control_app(self._light_window)
+                self._pad_window.set_esc_control_app(self._esc_window)
+                self._pad_window.set_bdshot_app(self._bdshot_window)
+        return getattr(self, attr)
 
     def _open_profile_dialog(self) -> None:
         dlg = QDialog(self)
@@ -408,6 +473,12 @@ class MainWindow(QMainWindow):
         self._toggle_win(self._light_window)
 
     def _toggle_pad(self) -> None:
+        self._toggle_win(self._ensure_pad())
+
+    def _open_camera_view(self) -> None:
+        self._ensure_pad().open_camera_view()   # works with the pad hidden
+
+    def _ensure_pad(self) -> ControlPadWindow:
         # Ensure all ESC backends exist (hidden is fine) so the pad's
         # PWM/DShot/bDShot selector can drive any without opening them first.
         if self._esc_window is None:
@@ -429,7 +500,7 @@ class MainWindow(QMainWindow):
             self._pad_window.set_esc_control_app(self._esc_window)
             self._pad_window.set_dshot_app(self._dshot_window)
             self._pad_window.set_bdshot_app(self._bdshot_window)
-        self._toggle_win(self._pad_window)
+        return self._pad_window
 
     def _toggle_vc288(self) -> None:
         if self._vc288_window is None:
@@ -527,9 +598,12 @@ class MainWindow(QMainWindow):
 
 
 def main() -> None:
+    # Qt logs every few-millisecond trim that keeps the live microphone in sync
+    # with the speakers. It is normal and nothing can be done about it.
+    QLoggingCategory.setFilterRules("qt.multimedia.ffmpeg.mediacapturesession.warning=false")
     app = QApplication(sys.argv)
     app.setApplicationName("IMU Plotter UI")
-    from PySide6.QtCore import Qt as _Qt
+    from PySide6.QtCore import QDir, QLockFile, Qt as _Qt
     from PySide6.QtWidgets import QProxyStyle, QStyle
     class _BigSlider(QProxyStyle):
         _HANDLE = 24   # handle size (px)
@@ -558,6 +632,12 @@ def main() -> None:
             return rect
 
     app.setStyle(_BigSlider())
+    # Two copies would both drive the robot through the same port.
+    lock = QLockFile(QDir.temp().filePath("imu_plotter_ui.lock"))
+    lock.setStaleLockTime(0)   # only a crashed copy's lock may be taken over
+    if not lock.tryLock(100) and lock.error() == QLockFile.LockError.LockFailedError:
+        QMessageBox.information(None, "IMU Plotter UI", "The app is already open.")
+        return
     win = MainWindow()
     win.show()
     sys.exit(app.exec())

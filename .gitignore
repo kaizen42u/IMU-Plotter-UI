@@ -1,4 +1,6 @@
 **/__pycache__
 /.venv
+/.venv-win
 /session_logs
+/recordings
 # /savedata

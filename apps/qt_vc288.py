@@ -238,6 +238,10 @@ class VC288Window(QWidget):
             self._a_display.setText("— A")
         self._update_state()
 
+    def reload_from_config(self) -> None:
+        """Sync the widgets from the pool after a profile switch."""
+        self._gpio_combo.set_gpio(self._cfg.gpio)
+
     def closeEvent(self, event) -> None:
         self._cfg.gpio = self._gpio_combo.currentText()
         pool.save()

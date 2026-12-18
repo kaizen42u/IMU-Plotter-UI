@@ -20,6 +20,9 @@ from qt_spinbox import HSpinBox
 from qt_throttled_slider import SliderDispatcher, ThrottledSlider
 
 
+_FADE_RATE = 20   # a fade lasts 2.56 s / rate: quick, but without a visible jump
+
+
 class _LightValuesDialog(QDialog):
     """Edit the ordered PWM-value sequence used by Array control mode."""
 
@@ -105,7 +108,7 @@ class LightControlWindow(QWidget):
         self._initialized = False
         self._current_gamma = float(self._gamma_str)
 
-        self._dispatcher = SliderDispatcher(serial_terminal)
+        self._dispatcher = SliderDispatcher(serial_terminal, interval_ms=30)
 
         self._build_ui()
         serial_terminal.register_connection_state_callback(self._on_connection_changed)
@@ -185,7 +188,7 @@ class LightControlWindow(QWidget):
         power_row.addWidget(QLabel("Power Level:"))
         self._power_slider = ThrottledSlider(
             self._dispatcher,
-            command_fn=lambda v: f"light fadeto {self._level_to_pwm(v)} 3 {self._current_gamma:g}",
+            command_fn=lambda v: f"light fadeto {self._level_to_pwm(v)} {_FADE_RATE} {self._current_gamma:g}",
             label_fn=lambda v: f"{self._level_to_pwm(v)}/256",
             label_width=60,
         )
@@ -279,6 +282,12 @@ class LightControlWindow(QWidget):
         if not self.serial_terminal.serial.is_connected():
             self._initialized = False   # firmware lost the light config
         self._update_state()
+
+    def percent(self) -> int | None:
+        """Last commanded brightness, or None before Init."""
+        if not self._initialized:
+            return None
+        return round(self._level_to_pwm(self._power_slider.value()) * 100 / 256)
 
     def increase_power(self) -> None:
         if self._initialized:

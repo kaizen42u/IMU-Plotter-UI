@@ -143,6 +143,13 @@ class LeakageWindow(QWidget):
         self._init_btn.setEnabled(connected)
         self._deinit_btn.setEnabled(connected)
 
+    def reload_from_config(self) -> None:
+        """Sync the widgets from the pool after a profile switch."""
+        self._gpio = self._cfg.gpio
+        self._calib_scans = self._cfg.calibration_scans
+        self._gpio_combo.setCurrentText(self._gpio)
+        self._scans_entry.setText(str(self._calib_scans))
+
     def _save_config(self) -> None:
         self._cfg.gpio = self._gpio
         try:

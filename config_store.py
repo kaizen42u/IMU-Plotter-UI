@@ -139,13 +139,36 @@ def _resolve_startup_path() -> Path:
     return base / 'profiles' / 'config.json'
 
 
-def _persist_active(path: Path) -> None:
-    """Update global.json so the next launch reopens the same profile."""
-    global_json = Path(__file__).parent / 'global.json'
+def _read_global() -> dict:
     try:
-        global_json.write_text(json.dumps({'active_config_path': str(path)}, indent=2))
+        data = json.loads((Path(__file__).parent / 'global.json').read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _update_global(key: str, value) -> None:
+    """Set one key in global.json, keeping the others."""
+    data = _read_global()
+    data[key] = value
+    try:
+        (Path(__file__).parent / 'global.json').write_text(json.dumps(data, indent=2))
     except IOError as exc:
         print(f"[Config] could not update global.json: {exc}")
+
+
+def _persist_active(path: Path) -> None:
+    """Update global.json so the next launch reopens the same profile."""
+    _update_global('active_config_path', str(path))
+
+
+def auto_configure_enabled() -> bool:
+    """App-wide (not per profile): the profile isn't known until after it has run."""
+    return bool(_read_global().get('auto_configure', True))
+
+
+def set_auto_configure_enabled(enabled: bool) -> None:
+    _update_global('auto_configure', enabled)
 
 
 def switch_profile(path: Path) -> None:

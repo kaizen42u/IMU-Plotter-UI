@@ -19,6 +19,7 @@ class serialHandler:
         self.connected_port: str | None = (
             None  # Track the connected port for disconnect callback
         )
+        self._lost_port: str | None = None  # dropped on an I/O error, not yet reported
         self.killed: bool = False
         self.line_received_callback: Callable[[str], None] | None = None
         self.line_send_callback: Callable[[str], None] | None = None
@@ -75,6 +76,9 @@ class serialHandler:
                 # discard everything so the first readline() gets clean data.
                 sleep(0.1)
                 self.serial_port.reset_input_buffer()
+                # While the port opens, Linux can echo the robot's boot text back to
+                # it. Ctrl-U drops that half-typed line before the first command.
+                self.serial_port.write(b"\x15")
                 self.connected_port = port
                 self._killed_event.clear()
                 self.log(f"Port [{self.serial_port.name}] Connected")
@@ -103,6 +107,13 @@ class serialHandler:
                     self.serial_port = None
                     self.connected_port = None
 
+    def _drop_port(self) -> None:
+        """Close after an I/O error. The port monitor thread reports it, so the UI
+        resets its state and reconnects instead of believing nothing happened."""
+        with self._lock:
+            self._lost_port = self.connected_port
+            self.disconnect()
+
     def is_connected(self) -> bool:
         return self.serial_port is not None and self.serial_port.is_open
 
@@ -121,11 +132,26 @@ class serialHandler:
                 return True
             except serial.SerialException as err:
                 self.log(f"Failed to send data: {err}")
-                self.disconnect()
+                self._drop_port()
                 return False
             except Exception as err:
                 self.log(f"Error sending data: {err}")
                 return False
+
+    def send_heartbeat(self) -> None:
+        """One silent byte that keeps the firmware's motor auto-stop from firing.
+
+        Skips _lock: the read thread can hold it for long stretches while events
+        stream in, and a late heartbeat would stop the motors. A one-byte write
+        alongside a read is safe.
+        """
+        port = self.serial_port
+        if port is None or not port.is_open:
+            return
+        try:
+            port.write(b"\x06")
+        except Exception:
+            pass   # a dead port is reported by the reader / port monitor
 
     def read_from_port(self) -> None:
         try:
@@ -138,6 +164,7 @@ class serialHandler:
                         line = self.serial_port.readline()
                     except serial.SerialException as err:
                         self.log(f"Serial port error: {err}")
+                        self._drop_port()
                         break
                     except Exception as err:
                         self.log(f"Unexpected error reading from port: {err}")
@@ -202,6 +229,11 @@ class serialHandler:
                 if self.connected_port and self.connected_port not in new_ports:
                     port_disconnected = True
                     disconnected_port = self.connected_port
+                lost_port, self._lost_port = self._lost_port, None
+
+            # Already closed by an I/O error: only the UI still has to hear of it.
+            if lost_port and not port_disconnected and self.disconnect_callback:
+                self.disconnect_callback(lost_port)
 
             # Disconnect if port became unavailable
             if port_disconnected and disconnected_port:

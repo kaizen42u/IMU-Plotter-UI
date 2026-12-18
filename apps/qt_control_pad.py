@@ -5,6 +5,7 @@ from typing import Optional
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFormLayout,
@@ -17,6 +18,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from audio_monitor import AudioMonitor, microphones
+from apps.fpv_overlay import Telemetry
+from apps.qt_camera_view import CameraView, camera_names, default_camera
 from config_store import pool
 from qt_spinbox import HDoubleSpinBox
 
@@ -57,8 +61,13 @@ class ControlPadWindow(QWidget):
         self.dshot_app = dshot_app               # DShot backend
         self.bdshot_app = bdshot_app             # bidirectional DShot backend
         self._custom_power: dict[str, list[float]] = {}
+        self._camera_view: CameraView | None = None
+        self._telemetry = Telemetry(serial_terminal, self)
         # Which backend the pad drives: "pwm", "dshot", or "bdshot".
         self._esc_source: str = getattr(_cfg, "esc_source", None) or "pwm"
+
+        self._audio = AudioMonitor(self)
+        self._audio.devices_changed.connect(self._refresh_audio)
 
         self._build_ui()
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -89,6 +98,30 @@ class ControlPadWindow(QWidget):
         self._src_status.setStyleSheet("color:#888; font-size:11px;")
         src_row.addWidget(self._src_status)
         root.addWidget(src_box)
+
+        # --- Audio + camera ---
+        opts_row = QHBoxLayout()
+        opts_row.addWidget(QLabel("Audio:"))
+        self._audio_combo = QComboBox()
+        self._audio_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._audio_combo.setToolTip("Listen to this microphone while the pad or camera view is open")
+        self._audio_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._audio_combo.setMinimumContentsLength(18)   # some names are very long
+        self._audio_combo.activated.connect(self._on_audio_chosen)
+        opts_row.addWidget(self._audio_combo, stretch=1)
+        opts_row.addWidget(QLabel("Camera:"))
+        self._camera_combo = QComboBox()
+        self._camera_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._camera_combo.setMinimumWidth(160)
+        self._camera_combo.textActivated.connect(self._on_camera_chosen)
+        opts_row.addWidget(self._camera_combo)
+        self._camera_btn = QPushButton("Camera View")
+        self._camera_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._camera_btn.setToolTip("Full-screen video, driven with the same keys. Records while open.")
+        self._camera_btn.clicked.connect(lambda: self.open_camera_view())
+        opts_row.addWidget(self._camera_btn)
+        root.addLayout(opts_row)
 
         clusters = QHBoxLayout()
 
@@ -176,6 +209,117 @@ class ControlPadWindow(QWidget):
         root.addLayout(clusters)
         self._update_src_status()
         self.adjustSize()
+
+    # ------------------------------------------------------------------
+    # Audio + camera view
+    # ------------------------------------------------------------------
+
+    def _refresh_audio(self) -> None:
+        saved = _cfg.audio or ""
+        combo = self._audio_combo
+        combo.clear()
+        combo.addItem("Off", "")
+        for mic_id, name in microphones():
+            combo.addItem(name, mic_id)
+            combo.setItemData(combo.count() - 1, name, Qt.ItemDataRole.ToolTipRole)
+        if combo.findData(saved) < 0:
+            combo.addItem("Saved mic (not connected)", saved)   # resumes on replug
+        combo.setCurrentIndex(combo.findData(saved))
+        in_use = self.isVisible() or self._camera_view is not None
+        self._audio.play(saved if in_use else "")
+
+    def _on_audio_chosen(self, _index: int) -> None:
+        _cfg.audio = self._audio_combo.currentData()
+        pool.save()
+        self._audio.play(_cfg.audio)
+
+    def _refresh_cameras(self) -> None:
+        names = camera_names()
+        self._camera_combo.clear()
+        self._camera_combo.addItems(names)
+        self._camera_combo.setCurrentText(default_camera(names, _cfg.camera))
+
+    def _on_camera_chosen(self, name: str) -> None:
+        _cfg.camera = name
+        self._camera_combo.setCurrentText(name)
+        pool.save()
+
+    def open_camera_view(self) -> None:
+        if self._camera_view is not None:
+            self._camera_view.raise_()
+            self._camera_view.activateWindow()
+            return
+        if not self.isVisible():   # opened from the menu: showEvent hasn't filled this
+            self._refresh_cameras()
+        controls = [
+            ("Forward  W", self._esc_forward, ""),
+            ("Back  S", self._esc_backward, ""),
+            ("Left  A", self._esc_left, ""),
+            ("Right  D", self._esc_right, ""),
+            ("STOP  X", self._stop_escs, "stop"),
+            ("Up  U", self._esc_up, ""),
+            ("Down  J", self._esc_down, ""),
+            ("Roll L  I", self._esc_roll_left, ""),
+            ("Roll R  K", self._esc_roll_right, ""),
+            ("Light +  O", self._increase_light, ""),
+            ("Light −  L", self._decrease_light, ""),
+        ]
+        view = CameraView(self, controls, self._camera_combo.currentText(),
+                          _cfg.audio or "", _cfg.record is not False,
+                          self._telemetry, _cfg.info is not False, _cfg.level)
+        view.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        view.camera_selected.connect(self._on_camera_chosen)
+        view.recording_toggled.connect(self._on_recording_toggled)
+        view.info_toggled.connect(lambda on: self._save_setting("info", on))
+        view.level_set.connect(lambda angles: self._save_setting("level", angles))
+        view.closed.connect(self._on_camera_view_closed)
+        self._camera_view = view
+        self._refresh_audio()
+        view.showFullScreen()
+        view.activateWindow()
+        view.setFocus()
+
+    def _on_recording_toggled(self, on: bool) -> None:
+        self._save_setting("record", on)
+
+    def _save_setting(self, key: str, value) -> None:
+        setattr(_cfg, key, value)
+        pool.save()
+
+    def motor_levels(self) -> list[int]:
+        """Power last commanded to each motor, in percent."""
+        app = self._active_esc_app()
+        return app.power_levels() if app else []
+
+    def light_percent(self) -> int | None:
+        return self.light_control_app.percent() if self.light_control_app else None
+
+    def _on_camera_view_closed(self) -> None:
+        self._camera_view = None
+        self._refresh_audio()
+        self.setFocus()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._refresh_cameras()
+        self._refresh_audio()
+
+    def hideEvent(self, event) -> None:
+        if not event.spontaneous() and self._camera_view is None:   # closed, not just minimised
+            self._audio.stop()
+        super().hideEvent(event)
+
+    def reload_from_config(self) -> None:
+        """Drop the previous robot's power levels after a profile switch."""
+        self._custom_power.clear()
+        self._esc_source = _cfg.esc_source or "pwm"
+        for name, rb in self._src_radios.items():
+            rb.blockSignals(True)
+            rb.setChecked(name == self._esc_source)
+            rb.blockSignals(False)
+        self._update_src_status()
+        self._refresh_cameras()
+        self._refresh_audio()
 
     # ------------------------------------------------------------------
     # Keyboard control
@@ -354,6 +498,8 @@ class ControlPadWindow(QWidget):
         self._update_src_status()
 
     def closeEvent(self, event) -> None:
+        if self._camera_view is not None:
+            self._camera_view.close()
         self._save_custom_power()
         super().closeEvent(event)
 

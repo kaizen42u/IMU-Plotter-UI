@@ -245,6 +245,15 @@ class DShotWindow(QWidget):
             if dev._initialized and self._st.serial.is_connected():
                 self._st.send_command(f"dshot {dev._id} set {pwr:.3f}\n")
 
+    def power_levels(self) -> list[int]:
+        """Power last commanded to each motor, in percent."""
+        return [e._power_slider.value() for e in self._devices]
+
+    def show_stopped(self) -> None:
+        """The firmware stopped the motors itself; make the sliders agree."""
+        for dev in self._devices:
+            dev._power_slider.set_value_silent(0)
+
     def stop_all_escs(self) -> None:
         self.send_all_esc_power([0.0] * len(self._devices))
 

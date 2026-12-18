@@ -66,10 +66,14 @@ class ConfigManager:
     def _persist_global_state(self) -> None:
         """Persist the last opened config path to global.json."""
         try:
-            data = {"active_config_path": str(self.config_path)}
+            data = {}
+            if self.GLOBAL_STATE_PATH.exists():
+                with open(self.GLOBAL_STATE_PATH) as f:
+                    data = json.load(f)   # keep the other settings
+            data["active_config_path"] = str(self.config_path)
             with open(self.GLOBAL_STATE_PATH, "w") as f:
                 json.dump(data, f, indent=2)
-        except IOError as e:
+        except (IOError, ValueError) as e:
             print(f"Error saving global state: {e}")
 
     def load(self) -> None:
@@ -204,7 +208,7 @@ def list_config_profiles() -> Dict[str, Path]:
 
             try:
                 rel = path.relative_to(base_dir)
-                display = str(rel)
+                display = rel.as_posix()   # same names on Windows
             except ValueError:
                 display = path.name
 

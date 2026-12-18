@@ -50,6 +50,7 @@ class ParserDebugWindow(QWidget):
     BLUE   — command in flight
     GREEN  — completed OK      GREY   — body lines (children)
     RED    — completed FAIL    ORANGE — debug/unmatched    PURPLE — event
+    GREY   — deinit of a device that wasn't running
     """
 
     def __init__(self, parser, parent: QWidget | None = None) -> None:
@@ -184,6 +185,11 @@ class ParserDebugWindow(QWidget):
                 break
 
         color = _C_OK if status == "OK" else _C_FAIL
+        # Deinit of something that isn't running is refused but already true;
+        # Auto Configure does this before every setup. Not worth a red row.
+        if (status == "FAIL" and cmd.endswith(" deinit")
+                and any("not initialized" in l.lower() for l in body)):
+            color, status = _C_BODY, "not running"
 
         if item is None:
             item = _make_item("", color, bold=True)

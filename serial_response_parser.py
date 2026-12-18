@@ -149,6 +149,10 @@ class SerialResponseParser:
         """Called when a response completes: callback(cmd, body_lines, status)."""
         self._response_cbs.append(callback)
 
+    def unregister_response_callback(self, callback) -> None:
+        # Rebuild rather than remove(): this may run while the list is iterated.
+        self._response_cbs = [cb for cb in self._response_cbs if cb != callback]
+
     def register_debug_callback(self, callback: Callable[[str], None]) -> None:
         """Called for every line that lands in the debug buffer."""
         self._debug_cbs.append(callback)

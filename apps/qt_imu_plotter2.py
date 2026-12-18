@@ -211,6 +211,11 @@ class IMUPlotter2Window(QWidget):
         except Exception:
             return int(datetime.now().timestamp() * 1000)
 
+    def showEvent(self, event) -> None:
+        # Closing only hides this window, so restart what closeEvent stopped.
+        self._draw_timer.start()
+        super().showEvent(event)
+
     def closeEvent(self, event) -> None:
         self._draw_timer.stop()
         if self._view3d is not None:

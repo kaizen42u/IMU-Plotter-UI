@@ -263,6 +263,11 @@ class COMPortWindow(QWidget):
         self._cfg.auto_reconnect = self._reconnect_cb.isChecked()
         pool.save()
 
+    def showEvent(self, event) -> None:
+        # Closing only hides this window, so restart what closeEvent stopped.
+        self._port_poll.start()
+        super().showEvent(event)
+
     def closeEvent(self, event) -> None:
         self._save_config()
         self._port_poll.stop()

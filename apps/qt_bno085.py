@@ -19,6 +19,7 @@ from qt_spinbox import HSpinBox
 
 EVENT_ROTATION = "0x10"
 EVENT_ACCEL    = "0x11"
+EVENT_CALIBRATION = "0x12"
 
 # `bno085 get` inline response, e.g.:
 #   BNO085 [ 28993 ms] | Yaw: 46.03° Pitch: -1.34° Roll: -1.06° |
@@ -28,6 +29,8 @@ _RE_GET = re.compile(
     r".*?X\s*Accel:\s*(-?[\d.]+).*?Y\s*Accel:\s*(-?[\d.]+).*?Z\s*Accel:\s*(-?[\d.]+)",
     re.IGNORECASE,
 )
+
+_ACCURACY = ["unreliable", "low", "medium", "high"]
 
 _VAL_W = 75  # fixed width for value labels
 
@@ -49,7 +52,8 @@ class BNO085Window(QWidget):
         self.setWindowFlag(Qt.WindowType.Window)
         self._st          = serial_terminal
         self._parser      = parser
-        self._cfg         = pool.section("bno085", defaults={"tx_gpio": "GPIO5", "rx_gpio": "GPIO4"})
+        self._cfg         = pool.section("bno085", defaults={"tx_gpio": "GPIO5", "rx_gpio": "GPIO4",
+                                                              "heading_on": False, "heading_deg": 90})
         self._initialized   = False
         self._offset_btns:  list[QPushButton] = []
         self._tare_btns:    list[QPushButton] = []
@@ -60,6 +64,7 @@ class BNO085Window(QWidget):
 
         serial_terminal.register_event_callback(EVENT_ROTATION, self._on_rotation_event)
         serial_terminal.register_event_callback(EVENT_ACCEL,    self._on_accel_event)
+        serial_terminal.register_event_callback(EVENT_CALIBRATION, self._on_calibration_event)
         serial_terminal.register_connection_state_callback(self._on_connection_changed)
         self._on_connection_changed()
 
@@ -173,6 +178,32 @@ class BNO085Window(QWidget):
         offset_row.addStretch()
         root.addWidget(offset_box)
 
+        # ── Heading ───────────────────────────────────────────────────
+        heading_box = QGroupBox("Heading Correction")
+        heading_row = QHBoxLayout(heading_box)
+        self._heading_cb = QCheckBox("Clockwise")
+        self._heading_cb.setToolTip("Corrects the yaw everywhere; pitch and roll don't change")
+        self._heading_spin = HSpinBox()
+        self._heading_spin.setRange(-180, 180)
+        self._heading_spin.setSuffix(" °")
+        self._show_heading_config()
+        self._heading_cb.toggled.connect(self._on_heading_changed)
+        self._heading_spin.valueChanged.connect(self._on_heading_changed)
+        heading_row.addWidget(self._heading_cb)
+        heading_row.addWidget(self._heading_spin)
+        heading_row.addStretch()
+        root.addWidget(heading_box)
+
+        # ── Calibration ───────────────────────────────────────────────
+        cal_box = QGroupBox("Compass Calibration")
+        cal_lay = QVBoxLayout(cal_box)
+        self._cal_acc_lbl = QLabel("—")
+        self._cal_acc_lbl.setStyleSheet("font-weight: bold;")
+        cal_lay.addWidget(self._cal_acc_lbl)
+        self._cal_lbl = QLabel("Automatic")
+        cal_lay.addWidget(self._cal_lbl)
+        root.addWidget(cal_box)
+
         # ── Tare ──────────────────────────────────────────────────────
         tare_box = QGroupBox("Tare")
         tare_row = QHBoxLayout(tare_box)
@@ -208,10 +239,12 @@ class BNO085Window(QWidget):
                 self._initialized = True
                 self._save_config()
                 self._update_state()
+                self._send_heading()   # the robot forgets it when it reboots
                 # The sensor resets during init, so (re-)enable the rotation and
                 # linear-accel events now that it's up and streaming.
                 self._send(f"event enable {EVENT_ROTATION}")
                 self._send(f"event enable {EVENT_ACCEL}")
+                self._send(f"event enable {EVENT_CALIBRATION}")
         self._send(f"bno085 init {tx} {rx}", on_resp)
 
     def _do_deinit(self) -> None:
@@ -259,6 +292,44 @@ class BNO085Window(QWidget):
             msg = next((l.strip() for l in lines if l.strip()), status)
             self._status_lbl.setText(f"Offset {mode}: {msg}")
         self._send(f"bno085 offset {mode}", on_resp)
+
+    def _show_heading_config(self) -> None:
+        for widget, setter, value in (
+            (self._heading_cb, self._heading_cb.setChecked, bool(self._cfg.heading_on)),
+            (self._heading_spin, self._heading_spin.setValue, int(self._cfg.heading_deg)),
+        ):
+            widget.blockSignals(True)
+            setter(value)
+            widget.blockSignals(False)
+
+    def _on_heading_changed(self, _value) -> None:
+        self._cfg.heading_on = self._heading_cb.isChecked()
+        self._cfg.heading_deg = self._heading_spin.value()
+        pool.save()
+        if self._initialized:
+            self._send_heading()
+
+    def _send_heading(self) -> None:
+        on = self._heading_cb.isChecked()
+        def on_resp(lines, status):
+            msg = next((l.strip() for l in lines if l.strip()), status)
+            self._status_lbl.setText(msg)
+        self._send(f"bno085 heading on {self._heading_spin.value()}" if on else "bno085 heading off", on_resp)
+
+    def _on_calibration_event(self, timestamp: str, data: str) -> None:
+        try:
+            accuracy, error, saved = (int(float(v)) for v in data.split()[:3])
+            text = f"{_ACCURACY[accuracy].capitalize()} ±{error}°"
+        except (ValueError, IndexError):
+            return
+        self._cal_acc_lbl.setText(text)
+        if accuracy < 2:
+            hint = "Turn the robot every way"
+        elif saved >= accuracy:
+            hint = "Saved"
+        else:
+            hint = "Saving…"
+        self._cal_lbl.setText(hint)
 
     def _do_tare(self, mode: str) -> None:
         def on_resp(lines, status):
@@ -308,16 +379,29 @@ class BNO085Window(QWidget):
         for btn in self._offset_btns + self._tare_btns:
             btn.setEnabled(active)
         if not active:
+            self._cal_acc_lbl.setText("—")
             self._timer.stop()
             self._auto_cb.blockSignals(True)
             self._auto_cb.setChecked(False)
             self._auto_cb.blockSignals(False)
 
     # ------------------------------------------------------------------
+    def reload_from_config(self) -> None:
+        """Sync the widgets from the pool after a profile switch."""
+        self._tx_combo.set_gpio(self._cfg.tx_gpio)
+        self._rx_combo.set_gpio(self._cfg.rx_gpio)
+        self._show_heading_config()
+
     def _save_config(self) -> None:
         self._cfg.tx_gpio = self._tx_combo.currentText()
         self._cfg.rx_gpio = self._rx_combo.currentText()
         pool.save()
+
+    def showEvent(self, event) -> None:
+        # Closing only hides this window, so restart what closeEvent stopped.
+        if self._auto_cb.isChecked() and self._initialized:
+            self._timer.start(self._interval_spin.value())
+        super().showEvent(event)
 
     def closeEvent(self, event) -> None:
         self._timer.stop()

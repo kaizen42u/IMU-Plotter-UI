@@ -373,6 +373,16 @@ class ESCControlWindow(QWidget):
             if esc._initialized and self._st.serial.is_connected():
                 self._st.send_command(f"esc {esc._id} pw {pwr:.2f}\n")
 
+    def power_levels(self) -> list[int]:
+        """Power last commanded to each motor, in percent."""
+        return [e._power_slider.value() for e in self._escs]
+
+    def show_stopped(self) -> None:
+        """The firmware stopped the motors itself; make the sliders agree."""
+        for esc in self._escs:
+            esc._power_slider.set_value_silent(0)
+            esc._on_power_changed(0)
+
     def stop_all_escs(self) -> None:
         self.send_all_esc_power([0.0] * len(self._escs))
 
@@ -393,10 +403,18 @@ class ESCControlWindow(QWidget):
         freq = getattr(cfg, "frequency", None)
         if freq:
             self._freq_combo.setCurrentText(freq)
-        num = int(getattr(cfg, "num_escs", None) or 0)
+        # Profiles from the Tk edition call it num_of_esc.
+        num = int(cfg.num_escs or cfg.num_of_esc or 0)
         for i in range(num):
             saved = getattr(cfg, f"esc{i + 1}", None) or self._default_state(i + 1)
             self._add_esc(saved)
+
+    def reload_from_config(self) -> None:
+        """Sync the widgets from the pool after a profile switch."""
+        while self._escs:
+            self._remove_esc()
+        self._load_config()
+        self._on_connection_changed()
 
     def closeEvent(self, event) -> None:
         self._save_config()

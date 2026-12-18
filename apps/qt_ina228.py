@@ -420,6 +420,18 @@ class INA228Window(QWidget):
             w.setEnabled(connected and active)
 
     # ------------------------------------------------------------------
+    def reload_from_config(self) -> None:
+        """Sync the widgets from the pool after a profile switch."""
+        self._dev_combo.setCurrentText(str(self._cfg.device_id or "1"))
+        self._sda_combo.set_gpio(self._cfg.sda_gpio)
+        self._scl_combo.set_gpio(self._cfg.scl_gpio)
+        self._shunt_edit.setText(str(self._cfg.shunt_mohm))
+        self._addr_spin.setValue(int(float(self._cfg.i2c_addr)))
+        self._maxi_edit.setText(str(self._cfg.max_current_a))
+        index = self._range_combo.findData(str(self._cfg.adc_range))
+        if index >= 0:
+            self._range_combo.setCurrentIndex(index)
+
     def _save_config(self) -> None:
         self._cfg.device_id     = self._dev()
         self._cfg.sda_gpio      = self._sda_combo.currentText()
