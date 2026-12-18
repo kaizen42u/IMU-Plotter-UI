@@ -61,6 +61,8 @@ def prepare_camera(name: str, fresh: bool = False) -> None:
 
     def job(controls) -> None:
         for c in controls.read().values():
+            if c.key == "focus" and _cfg.auto_picture is not False:
+                continue         # the automatic picture moves the lens itself
             if c.key not in saved:
                 _to_default(controls, c)
         apply_tuning(controls, saved)

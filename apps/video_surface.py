@@ -21,10 +21,10 @@ void main() {
 }"""
 _FRAGMENT = """#version 130
 in vec2 uv; out vec4 color;
-uniform sampler2D luma, chroma, grid;     // luma holds RGB when rgb_input
+uniform sampler2D luma, chroma, grid, veil;     // luma holds RGB when rgb_input
 uniform bool rgb_input, enhance;
 uniform vec2 px, range_; uniform vec4 matrix_;
-uniform vec3 gain; uniform float red, black, white, local_, sharpen;
+uniform vec3 gain; uniform float red, black, white, local_, even, sharpen, lift;
 
 vec3 fetch(vec2 p) {
     if (rgb_input) return texture(luma, p).rgb;
@@ -36,6 +36,18 @@ float light(vec2 p) {
     return rgb_input ? dot(texture(luma, p).rgb, vec3(.2126, .7152, .0722))
                      : (texture(luma, p).r - range_.x) * range_.y;
 }
+// The picture around p without crossing edges: smooth where it is dark and noisy, so that
+// brightening does not bring up the grain, and no halo around bright things.
+const vec2 ring[6] = vec2[6](vec2(2.0, .6), vec2(-1.6, 2.6), vec2(-2.4, -3.2), vec2(3.4, -3.4), vec2(5.2, 3.6), vec2(-6.4, 1.2));
+vec4 calm(vec2 p, vec3 c, float y) {
+    vec4 sum = vec4(c, y); float n = 1.0, near = .02 + .25 * y;
+    for (int i = 0; i < 6; i++) {
+        vec3 d = clamp(fetch(p + px * ring[i]), 0.0, 1.0);
+        float l = dot(d, vec3(.2126, .7152, .0722)), w = (l - y) / near;
+        w = 1.0 / (1.0 + w * w * w * w); sum += w * vec4(d, l); n += w;
+    }
+    return sum / n;
+}
 void main() {
     if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) { color = vec4(0, 0, 0, 1); return; }
     vec3 c = clamp(fetch(uv), 0.0, 1.0);
@@ -45,12 +57,24 @@ void main() {
                       + light(uv + vec2(0, px.y)) + light(uv - vec2(0, px.y))) * .25;
         float edge = y - around;
         edge = sign(edge) * max(0.0, abs(edge) - .008);          // leave noise alone
+        vec4 base = y < .3 ? calm(uv, c, y) : vec4(c, y);    // bright parts need none, and it takes time
+        float dark = lift > 0.0 ? 1.0 - smoothstep(.04, .22, base.w) : 0.0;
+        c = mix(c, base.rgb, .8 * dark);
+        edge *= 1.0 - .7 * dark;
+        float haze = texture(veil, uv).r;
+        c = max(c - haze, 0.0) / (1.0 - haze);
+        y = max(y - haze, 0.0) / (1.0 - haze);
+        float b = max(base.w - haze, 0.0) / (1.0 - haze);
         c.r += red * (1.0 - c.r) * c.g;
         c *= gain;
         c = (c - black) / (white - black);
         float tone = clamp(y, 0.0, 1.0);
         float room = 4.0 * tone * (1.0 - tone);                  // protects black and white
-        c += local_ * room * (y - texture(grid, uv).r) + clamp(sharpen * 2.0 * edge, -.12, .12);
+        float area = max(texture(grid, uv).r - haze, 0.0) / (1.0 - haze);
+        c *= clamp(pow(.45 / max(area, .06), even), .87, 1.25);
+        float up = (1.0 + lift) / (1.0 + lift * min(1.0, b * 2.2));   // dark parts up, bright ones stay
+        c = mix(vec3(dot(c, vec3(.2126, .7152, .0722))), c, mix(1.0, .45, dark)) * up;   // colour down there is mostly noise
+        c += local_ * room * (y - area) + clamp(sharpen * 2.0 * edge, -.12, .12);
     }
     color = vec4(clamp(c, 0.0, 1.0), 1.0);
 }"""
@@ -98,11 +122,12 @@ class VideoSurface(QOpenGLWidget):
         self._new = self._frame is not None
         try:
             self._program = self._build()
-            self._textures = [int(t) for t in GL.glGenTextures(3)]
+            self._textures = [int(t) for t in GL.glGenTextures(4)]
             self._vao = GL.glGenVertexArrays(1)
             self._at = {n: GL.glGetUniformLocation(self._program, n) for n in (
-                "scale", "luma", "chroma", "grid", "rgb_input", "enhance", "px", "range_", "matrix_",
-                "gain", "red", "black", "white", "local_", "sharpen")}
+                "scale", "luma", "chroma", "grid", "veil", "rgb_input", "enhance", "px", "range_", "matrix_",
+                "gain", "red", "black", "white", "local_", "even",
+                "sharpen", "lift")}
         except Exception as e:   # noqa: BLE001 — any driver trouble means: use the plain painter
             self._fail(e)
 
@@ -204,8 +229,10 @@ class VideoSurface(QOpenGLWidget):
         if look is not None:
             g = np.ascontiguousarray(look.grid, np.float32)
             self._upload(2, g, g.shape[1], g.shape[0], g.strides[0], "f")
+            g = np.ascontiguousarray(look.veil, np.float32)
+            self._upload(3, g, g.shape[1], g.shape[0], g.strides[0], "f")
         GL.glUseProgram(self._program)
-        for unit, name in enumerate(("luma", "chroma", "grid")):
+        for unit, name in enumerate(("luma", "chroma", "grid", "veil")):
             GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
             GL.glBindTexture(GL.GL_TEXTURE_2D, self._textures[unit])
             GL.glUniform1i(at[name], unit)
@@ -213,17 +240,20 @@ class VideoSurface(QOpenGLWidget):
         GL.glUniform1i(at["rgb_input"], rgb)
         GL.glUniform1i(at["enhance"], look is not None)
         GL.glUniform2f(at["px"], 1 / w, 1 / h)
+        if look is not None and range_[0]:
+            black = 16 * (1 - look.deep)
+            range_ = (black / 255, 255 / (235 - black))
         GL.glUniform2f(at["range_"], *range_)
         GL.glUniform4f(at["matrix_"], *matrix)
         if look is not None:
             GL.glUniform3f(at["gain"], *(float(x) for x in look.gain))
             for name, value in (("red", look.red), ("black", look.black), ("white", look.white),
-                                ("local_", look.local), ("sharpen", look.sharpen)):
+                                ("local_", look.local), ("even", look.even), ("lift", look.lift), ("sharpen", look.sharpen)):
                 GL.glUniform1f(at[name], float(value))
         GL.glBindVertexArray(self._vao)
         GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
         GL.glBindVertexArray(0)
         GL.glUseProgram(0)
-        for unit in (2, 1, 0):
+        for unit in (3, 2, 1, 0):
             GL.glActiveTexture(GL.GL_TEXTURE0 + unit)
             GL.glBindTexture(GL.GL_TEXTURE_2D, 0)

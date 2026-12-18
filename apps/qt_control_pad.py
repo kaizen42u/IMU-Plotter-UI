@@ -284,7 +284,8 @@ class ControlPadWindow(QWidget):
         view.level_set.connect(lambda angles: self._save_setting("level", angles))
         view.closed.connect(self._on_camera_view_closed)
         view.settings_requested.connect(self.camera_settings_requested)
-        self._auto = AutoControl(lambda: self.light_control_app, view.set_look, view)
+        self._auto = AutoControl(lambda: self.light_control_app, view.set_look,
+                                 lambda: self._telemetry.get("depth"), view)
         view.started.connect(self._auto.camera_started)
         view.frame_shown.connect(self._auto.on_frame)
         view.closed.connect(self._auto.stop)
